@@ -1,0 +1,9 @@
+{
+  "//": "Copy this to scripts/public-copy.json (it's never published) to replace extra private words, or leave files out of the public copy. Values from wrangler.jsonc are found automatically.",
+  "replace": {
+    "Your Name": "Klad contributors"
+  },
+  "exclude": [
+    "^notes-to-self\\.md$"
+  ]
+}
