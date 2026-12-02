@@ -36,7 +36,7 @@ with sync_playwright() as p:
     page.wait_for_selector('#editor:not([hidden])')
     page.wait_for_timeout(500)
 
-    box = page.locator('#c-live').bounding_box()
+    box = page.locator('#page').bounding_box()
     ox, oy = box['x'], box['y']
     sc = box['width'] / 794
 
@@ -66,7 +66,8 @@ with sync_playwright() as p:
     assert data['strokes'][2]['t'] == 'hl'
     print('synced page with', len(data['strokes']), 'strokes; status:', page.inner_text('#editor [data-status]'))
     manifest = [f for f in files if f['name'] == '_notebook.json'][0]
-    assert svgs[0]['id'] in json.loads(manifest['content'])['pages'], 'manifest has page id'
+    mf = json.loads(manifest['content'])
+    assert any(svgs[0]['id'] in g['pages'] for g in mf['notes'].values()), 'manifest has page id'
 
     # undo / redo
     page.click('#undo'); page.click('#redo')
@@ -103,9 +104,9 @@ with sync_playwright() as p:
     files = drive_files()
     names = sorted(f['name'] for f in files if f['mimeType'] == 'image/svg+xml' and not f['trashed'])
     print('drive pages:', names)
-    assert names == ['Page 1.svg', 'Page 2.svg'], names
+    assert names == ['Note 1 · 1.svg', 'Note 2 · 1.svg'], names
     m = json.loads([f for f in files if f['name'] == '_notebook.json'][0]['content'])
-    assert len(m['pages']) == 2 and not any(x.startswith('local-') for x in m['pages']), m
+    assert len(m['pages']) == 2 and not any(p.startswith('local-') for g in m['notes'].values() for p in g['pages']), m
 
     # export menu
     page.click('#share')
@@ -155,7 +156,7 @@ with sync_playwright() as p:
 
     # conflict: device 2 edits page 1 and syncs; device 1 (stale) edits too
     cdp2 = ctx2.new_cdp_session(p2)
-    bx = p2.locator('#c-live').bounding_box()
+    bx = p2.locator('#page').bounding_box()
     def pen2(pts):
         x, y = pts[0]
         cdp2.send('Input.dispatchMouseEvent', {'type': 'mousePressed', 'x': x, 'y': y, 'button': 'left', 'clickCount': 1, 'pointerType': 'pen', 'force': .5})

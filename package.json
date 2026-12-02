@@ -1,11 +1,11 @@
 {
   "name": "klad",
-  "version": "1.0.1",
+  "version": "2.0.0",
   "scripts": {
     "deploy": "node scripts/sync-version.mjs --check && wrangler deploy",
     "dev": "wrangler dev",
     "version": "node scripts/sync-version.mjs",
-    "test": "node --import ./test/register.mjs test/api.test.mjs && node --import ./test/register.mjs test/rootmerge.test.mjs && node --import ./test/register.mjs test/sections.test.mjs && node --import ./test/register.mjs test/users.test.mjs"
+    "test": "node --import ./test/register.mjs test/api.test.mjs && node --import ./test/register.mjs test/rootmerge.test.mjs && node --import ./test/register.mjs test/sections.test.mjs && node --import ./test/register.mjs test/users.test.mjs && node --import ./test/register.mjs test/notes.test.mjs && node --import ./test/register.mjs test/onedrive.test.mjs"
   },
   "dependencies": {
     "perfect-freehand": "^1.2.3"

@@ -50,12 +50,12 @@ with sync_playwright() as p:
 
     # Mouse: drag Page 2 into the section's empty area
     tx, ty = centre(A.locator('.sec-list'))
-    mouse_drag(A, A.locator('.pg', has_text='Page 2').first, tx, ty)
+    mouse_drag(A, A.locator('.pg', has_text='Note 2').first, tx, ty)
     print('after mouse drag  top:', names(A), ' section:', secnames(A))
 
     # Touch: long-press Page 4 and drop it on the section heading
     hx, hy = centre(A.locator('.sec-head'))
-    touch_drag(ca, A, A.locator('.pg', has_text='Page 4').first, hx, hy)
+    touch_drag(ca, A, A.locator('.pg', has_text='Note 4').first, hx, hy)
     print('after touch drag  top:', names(A), ' section:', secnames(A))
 
     # Quick touch swipe must scroll, not drag
@@ -67,8 +67,8 @@ with sync_playwright() as p:
     print('swipe did not reorder:', names(A) == before, A.locator('#editor:not([hidden])').count() == 0)
 
     # Reorder inside the section: Page 4 before Page 2
-    p2 = A.locator('.sec .pg', has_text='Page 2').first.bounding_box()
-    mouse_drag(A, A.locator('.sec .pg', has_text='Page 4').first, p2['x'] + 10, p2['y'] + p2['height'] / 2)
+    p2 = A.locator('.sec .pg', has_text='Note 2').first.bounding_box()
+    mouse_drag(A, A.locator('.sec .pg', has_text='Note 4').first, p2['x'] + 10, p2['y'] + p2['height'] / 2)
     print('section order:', secnames(A))
 
     # Move the section to the top
@@ -107,7 +107,7 @@ with sync_playwright() as p:
     A.click('.sec-head .sec-name'); A.wait_for_timeout(300)
 
     # Menu: move Page 1 into the section
-    A.locator('#pg-grid > .pg', has_text='Page 1').locator('[data-pgmore]').click()
+    A.locator('#pg-grid > .pg', has_text='Note 1').locator('[data-pgmore]').click()
     A.click('#menu >> text=Move to Week 1'); A.wait_for_timeout(400)
     print('after menu move  top:', names(A), ' section:', secnames(A))
 

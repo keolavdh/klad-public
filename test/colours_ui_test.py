@@ -41,7 +41,7 @@ with sync_playwright() as p:
     A.click('.tool[data-tool=la]'); pen(ca, A, [(110, 170), (420, 170), (420, 230), (110, 230), (110, 170)]); A.wait_for_timeout(200)
     A.click('#options [data-recolour-any]'); A.fill('#menu .cp-hex', '#0A7D6B'); A.press('#menu .cp-hex', 'Enter'); A.wait_for_timeout(300)
     A.click('.tool[data-tool=pen]'); A.wait_for_timeout(3000)
-    d = files(); pg = [f for f in d if f['name'] == 'Page 1.svg' and 'klad-data' in f['content']]
+    d = files(); pg = [f for f in d if f['name'] == 'Note 1 · 1.svg' and 'klad-data' in f['content']]
     strokes = [json.loads(f['content'].split('<![CDATA[')[1].split(']]>')[0])['strokes'] for f in pg]
     print('stroke colours in Drive:', [s['c'] for st in strokes for s in st])
 

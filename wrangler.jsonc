@@ -30,7 +30,8 @@
     "ACCESS_AUD": "PASTE_ACCESS_APPLICATION_AUD_TAG",
     // Step 5a of the README (Google Drive). Leave empty if you only use OneDrive.
     "GOOGLE_CLIENT_ID": "PASTE_GOOGLE_CLIENT_ID.apps.googleusercontent.com",
-    "ROOT_FOLDER_NAME": "Notes"
+    "ROOT_FOLDER_NAME": "Notes",
+    "MS_CLIENT_ID": "PASTE_MS_CLIENT_ID"
     // Secrets, set with `npx wrangler secret put <NAME>`:
     //   GOOGLE_CLIENT_SECRET
     //   PUBLIC_REPO_TOKEN

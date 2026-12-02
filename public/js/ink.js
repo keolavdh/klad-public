@@ -21,6 +21,68 @@ export const isColour = c => typeof c === 'string' && /^#[0-9a-fA-F]{6}$/.test(c
 // Size of a page, or of a note when `note` is its colour.
 export const size = note => (note ? [NOTE, NOTE] : [PAGE_W, PAGE_H]);
 
+/* ---------- notes: one or more A4 pages ----------
+   A note is one file holding as many A4 pages as it needs, one under the other. Its layout:
+     view   'endless' – one long sheet; dashed lines show where each page ends (for printing)
+            'pages'   – separate A4 sheets with gaps between them
+     margin whether the red margin line is drawn
+     pages  how many pages the note has been given (it never shows fewer than its writing needs)
+   Strokes are kept in note coordinates: page p runs from y = p * PAGE_H to (p + 1) * PAGE_H.
+   On screen, the 'pages' view adds a gap between sheets; geometry() converts between the two. */
+
+export const PAGE_GAP = 28;
+export const MAX_PAGES = 200;
+export const LEGACY_LAYOUT = { view: 'pages', margin: true, pages: 1 }; // pages made before notes had layouts
+export const NEW_LAYOUT = { view: 'endless', margin: false, pages: 1 };
+export function validLayout(l) {
+  if (!l || typeof l !== 'object') return { ...LEGACY_LAYOUT };
+  const pages = Number.isInteger(l.pages) && l.pages >= 1 && l.pages <= MAX_PAGES ? l.pages : 1;
+  return { view: l.view === 'endless' ? 'endless' : 'pages', margin: l.margin !== false, pages };
+}
+
+// How many A4 pages the writing reaches down to (at least 1). Empty space below doesn't count.
+export function contentPages(strokes) {
+  let bottom = 0;
+  for (const s of strokes) { const b = info(s).box; bottom = Math.max(bottom, b.y + b.h); }
+  return Math.max(1, Math.min(MAX_PAGES, Math.ceil((bottom - 2) / PAGE_H)));
+}
+
+// The note's pages as they're shown: `pages` sheets, with gaps between them in the 'pages' view.
+export function geometry(view, pages) {
+  const gap = view === 'pages' ? PAGE_GAP : 0, step = PAGE_H + gap;
+  const clampP = p => Math.max(0, Math.min(pages - 1, p));
+  return {
+    view, pages, gap,
+    height: pages * PAGE_H + (pages - 1) * gap,
+    top: p => p * step,                                    // where page p starts on screen
+    pageAt: yd => clampP(Math.floor(yd / step)),           // the page under a screen position
+    toDisp: y => y + clampP(Math.floor(y / PAGE_H)) * gap, // note → screen
+    // screen → note; with `page`, kept on that page (a stroke stays on the sheet it started on)
+    toNote(yd, page = null) {
+      if (!gap) return yd;
+      const p = page == null ? clampP(Math.floor(yd / step)) : page;
+      return p * PAGE_H + Math.max(0, Math.min(PAGE_H, yd - p * step));
+    }
+  };
+}
+
+// Draws a note's ink in screen coordinates: one pass for an endless note, one per visible sheet otherwise.
+export function drawNoteInk(ctx, strokes, g, { dark = false, skip = null, from = 0, to = Infinity } = {}) {
+  if (!g.gap) { drawStrokes(ctx, strokes, { dark, skip }); return; }
+  for (let p = g.pageAt(from); p < g.pages && g.top(p) <= to; p++) {
+    const y0 = p * PAGE_H, y1 = y0 + PAGE_H;
+    const here = strokes.filter(s => { const b = info(s).box; return b.y < y1 && b.y + b.h > y0; });
+    if (!here.length) continue;
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, g.top(p), PAGE_W, PAGE_H);
+    ctx.clip();
+    ctx.translate(0, g.top(p) - y0);
+    drawStrokes(ctx, here, { dark, skip });
+    ctx.restore();
+  }
+}
+
 export const PAPER = {
   light: { paper: '#FBFAF6', line: '#C9D8EE', margin: '#E8A9A9' },
   dark: { paper: '#1E2024', line: '#34404F', margin: '#6E3B3B' }
@@ -226,27 +288,59 @@ function drawText(ctx, s, dark) {
 
 /* ---------- canvas rendering (ctx already scaled to page units) ---------- */
 
-export function drawPaper(ctx, spacingKey, { dark = false, lines = true, note = null } = {}) {
+// Paper for a note, in screen coordinates (see geometry). `g` defaults to a single A4 page.
+// breaks: draw the dashed page-break guides of an endless note.
+export function drawPaper(ctx, spacingKey, { dark = false, lines = true, note = null, margin = true, g = null, breaks = true, from = 0, to = Infinity } = {}) {
   if (note) { ctx.fillStyle = note; ctx.fillRect(0, 0, NOTE, NOTE); return; }
+  g ||= geometry('pages', 1);
   const pal = dark ? PAPER.dark : PAPER.light;
-  ctx.fillStyle = pal.paper;
-  ctx.fillRect(0, 0, PAGE_W, PAGE_H);
-  if (!lines) return;
   const gap = SPACING[spacingKey] || SPACING.narrow;
-  ctx.lineWidth = 1;
-  ctx.strokeStyle = pal.line;
-  ctx.beginPath();
-  for (let y = TOP; y <= BOTTOM + 0.1; y += gap) {
-    ctx.moveTo(0, Math.round(y) + 0.5);
-    ctx.lineTo(PAGE_W, Math.round(y) + 0.5);
+  if (!g.gap) { ctx.fillStyle = pal.paper; ctx.fillRect(0, 0, PAGE_W, g.height); }
+  for (let p = g.pageAt(from); p < g.pages && g.top(p) <= to; p++) {
+    const top = g.top(p);
+    if (g.gap) { ctx.fillStyle = pal.paper; ctx.fillRect(0, top, PAGE_W, PAGE_H); }
+    if (lines) {
+      ctx.lineWidth = 1;
+      ctx.strokeStyle = pal.line;
+      ctx.beginPath();
+      for (let y = TOP; y <= BOTTOM + 0.1; y += gap) {
+        ctx.moveTo(0, Math.round(top + y) + 0.5);
+        ctx.lineTo(PAGE_W, Math.round(top + y) + 0.5);
+      }
+      ctx.stroke();
+      if (margin) {
+        ctx.strokeStyle = pal.margin;
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.moveTo(MARGIN_X, top);
+        ctx.lineTo(MARGIN_X, top + PAGE_H);
+        ctx.stroke();
+      }
+    }
+    if (!g.gap && breaks && p > 0) {
+      // Where an A4 page ends, for printing: a dashed line with the page number.
+      ctx.save();
+      ctx.strokeStyle = dark ? 'rgba(255,133,0,.55)' : 'rgba(224,90,0,.5)';
+      ctx.lineWidth = 1.5;
+      ctx.setLineDash([8, 6]);
+      ctx.beginPath();
+      ctx.moveTo(0, top);
+      ctx.lineTo(PAGE_W, top);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      const label = `Page ${p + 1}`;
+      ctx.font = '600 11px Inter, system-ui, sans-serif';
+      const w = ctx.measureText(label).width + 16;
+      ctx.fillStyle = dark ? '#3A2A1A' : '#FFF3E6';
+      ctx.beginPath();
+      if (ctx.roundRect) ctx.roundRect(PAGE_W - w - 10, top - 9, w, 18, 9); else ctx.rect(PAGE_W - w - 10, top - 9, w, 18);
+      ctx.fill();
+      ctx.fillStyle = dark ? '#FFB061' : '#B84A00';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(label, PAGE_W - w - 2, top + 0.5);
+      ctx.restore();
+    }
   }
-  ctx.stroke();
-  ctx.strokeStyle = pal.margin;
-  ctx.lineWidth = 1.5;
-  ctx.beginPath();
-  ctx.moveTo(MARGIN_X, 0);
-  ctx.lineTo(MARGIN_X, PAGE_H);
-  ctx.stroke();
 }
 
 export function drawStroke(ctx, s, { dark = false, dx = 0, dy = 0 } = {}) {
@@ -381,12 +475,21 @@ export function compact(strokes) {
   });
 }
 
-export function toSVG(strokes, spacingKey, note = null) {
+// Pages a note's file holds: enough for its writing, and at least what the note's been given in the
+// A4 pages view (an endless note keeps no blank pages at the end).
+export function filePages(strokes, layout) {
+  const l = validLayout(layout);
+  return Math.max(contentPages(strokes), l.view === 'pages' ? l.pages : 1);
+}
+
+export function toSVG(strokes, spacingKey, note = null, layout = null) {
   const pal = PAPER.light;
   const gap = SPACING[spacingKey] || SPACING.narrow;
+  const lay = note ? null : validLayout(layout || LEGACY_LAYOUT);
+  const n = note ? 1 : layout && layout.fixed ? Math.max(1, layout.pages | 0) : filePages(strokes, lay);
   let lines = '';
-  for (let y = TOP; y <= BOTTOM + 0.1; y += gap) lines += `M0 ${r1(y)}H${PAGE_W}`;
-  const data = JSON.stringify({ app: 'klad', v: 1, ...(note ? { note } : { spacing: spacingKey }), strokes: compact(strokes) });
+  for (let p = 0; p < n; p++) for (let y = TOP; y <= BOTTOM + 0.1; y += gap) lines += `M0 ${r1(p * PAGE_H + y)}H${PAGE_W}`;
+  const data = JSON.stringify({ app: 'klad', v: 1, ...(note ? { note } : { spacing: spacingKey, layout: { ...lay, pages: n } }), strokes: compact(strokes) });
   const dk = noteDark(note);
   const col = s => (dk ? { ...s, c: displayColour(s.c, true) } : s);
   const hl = strokes.filter(s => s.t === 'hl').map(s => `<path fill="${s.c}" d="${info(s).d}"/>`).join('');
@@ -394,10 +497,11 @@ export function toSVG(strokes, spacingKey, note = null) {
   const mm = n => r1(n / MM) + 'mm';
   const paper = note
     ? `<rect width="${NOTE}" height="${NOTE}" fill="${note}"/>`
-    : `<rect width="${PAGE_W}" height="${PAGE_H}" fill="${pal.paper}"/>
-<path d="${lines}" stroke="${pal.line}" stroke-width="1" fill="none"/>
-<path d="M${r1(MARGIN_X)} 0V${PAGE_H}" stroke="${pal.margin}" stroke-width="1.5" fill="none"/>`;
-  const [w, h] = size(note);
+    : `<rect width="${PAGE_W}" height="${PAGE_H * n}" fill="${pal.paper}"/>
+<path d="${lines}" stroke="${pal.line}" stroke-width="1" fill="none"/>` +
+      (lay.margin ? `\n<path d="M${r1(MARGIN_X)} 0V${PAGE_H * n}" stroke="${pal.margin}" stroke-width="1.5" fill="none"/>` : '');
+  const [w, h1] = size(note);
+  const h = h1 * n;
   return `<?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" width="${mm(w)}" height="${mm(h)}" viewBox="0 0 ${w} ${h}">
 <metadata id="klad-data"><![CDATA[${data}]]></metadata>${fontImport(strokes)}
@@ -433,7 +537,7 @@ export function fromSVG(text) {
   for (const s of Array.isArray(data.strokes) ? data.strokes : []) {
     if (s && s.t === 'text') {
       if (!isColour(s.c) || typeof s.text !== 'string' || s.text.length > 20000) continue;
-      if (!num(s.s, 4, 200) || !num(s.x, -5000, 5000) || !num(s.y, -5000, 5000) || !num(s.w, 1, 5000)) continue;
+      if (!num(s.s, 4, 200) || !num(s.x, -5000, 5000) || !num(s.y, -5000, PAGE_H * MAX_PAGES) || !num(s.w, 1, 5000)) continue;
       strokes.push({ t: 'text', c: s.c, f: validFamily(s.f) ? s.f : DEFAULT_FONT, s: s.s, l: num(s.l, 4, 400) ? s.l : s.s * 1.35, x: s.x, y: s.y, w: s.w, text: s.text });
       continue;
     }
@@ -447,19 +551,23 @@ export function fromSVG(text) {
     if (s.pr) o.pr = 1;
     strokes.push(o);
   }
-  return { strokes, spacing: data.spacing === 'wide' ? 'wide' : data.spacing === 'narrow' ? 'narrow' : null, note: isColour(data.note) ? data.note : null };
+  return { strokes, spacing: data.spacing === 'wide' ? 'wide' : data.spacing === 'narrow' ? 'narrow' : null, note: isColour(data.note) ? data.note : null, layout: validLayout(data.layout) };
 }
 
 /* ---------- PNG ---------- */
 
-export function renderPNG(strokes, spacingKey, lines, scale = 2, note = null) {
+export function renderPNG(strokes, spacingKey, lines, scale = 2, note = null, layout = null) {
   const c = document.createElement('canvas');
-  const [w, h] = size(note);
+  const lay = note ? null : validLayout(layout || LEGACY_LAYOUT);
+  const n = note ? 1 : layout && layout.fixed ? Math.max(1, layout.pages | 0) : filePages(strokes, lay);
+  const [w, h1] = size(note);
+  const h = h1 * n;
+  scale = Math.min(scale, Math.sqrt(16e6 / (w * h))); // long notes: smaller, within the browser's canvas limit
   c.width = Math.round(w * scale);
   c.height = Math.round(h * scale);
   const ctx = c.getContext('2d');
   ctx.scale(scale, scale);
-  drawPaper(ctx, spacingKey, { dark: false, lines, note });
+  drawPaper(ctx, spacingKey, { dark: false, lines, note, margin: lay ? lay.margin : true, g: geometry('endless', n), breaks: false });
   if (noteDark(note)) { drawStrokes(ctx, strokes, { dark: true }); return new Promise(res => c.toBlob(res, 'image/png')); }
   drawStrokes(ctx, strokes, { dark: false });
   return new Promise((res, rej) => c.toBlob(b => (b ? res(b) : rej(new Error('Could not make image'))), 'image/png'));
@@ -535,6 +643,20 @@ function glyphOps(cmds) {
   return any ? o + 'f\n' : '';
 }
 
+// A note as PDF pages: each A4 page gets the strokes that reach onto it, moved to the page's top.
+// (Writing that crosses a page break shows on both pages, cut at the edge.)
+export function notePDFPages(strokes, spacingKey, layout) {
+  const lay = validLayout(layout);
+  const n = filePages(strokes, lay);
+  const out = [];
+  for (let p = 0; p < n; p++) {
+    const y0 = p * PAGE_H, y1 = y0 + PAGE_H;
+    const here = strokes.filter(s => { const b = info(s).box; return b.y < y1 && b.y + b.h > y0; }).map(s => (p ? translated(s, 0, -y0) : s));
+    out.push({ strokes: here, spacing: spacingKey, margin: lay.margin });
+  }
+  return out;
+}
+
 export function buildPDF(pages, lines) {
   const k = 595.28 / PAGE_W; // 1 page unit in PDF points
   const objs = [];
@@ -554,7 +676,7 @@ export function buildPDF(pages, lines) {
     if (lines && !pg.note) {
       c += `${rgb(pal.line)} RG 1 w\n`;
       for (let y = TOP; y <= BOTTOM + 0.1; y += gap) c += `0 ${n2(y)} m ${PAGE_W} ${n2(y)} l S\n`;
-      c += `${rgb(pal.margin)} RG 1.5 w ${n2(MARGIN_X)} 0 m ${n2(MARGIN_X)} ${PAGE_H} l S\n`;
+      if (pg.margin !== false) c += `${rgb(pal.margin)} RG 1.5 w ${n2(MARGIN_X)} 0 m ${n2(MARGIN_X)} ${PAGE_H} l S\n`;
     }
     const hl = pg.strokes.filter(s => s.t === 'hl');
     if (hl.length) {

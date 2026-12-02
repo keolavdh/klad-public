@@ -399,3 +399,41 @@ dialog label.radio input { width: auto; height: auto; margin: 0; }
   #pages-add { padding: 0 12px; }
 }
 dialog ul { margin: 0; padding-left: 20px; color: var(--muted); }
+
+/* Notes made of A4 pages */
+.menu .hint { font-size: 12px; padding: 4px 12px 6px; }
+#page.sheets { background-color: transparent; box-shadow: none; }
+#page.sheets #c-paper { filter: drop-shadow(0 1px 3px rgba(0, 0, 0, .12)); }
+#page { touch-action: none; }
+#page-name { cursor: pointer; }
+
+/* Note cards: title (pages), endless tag, stacked edges for notes of several pages */
+.pg-title { display: inline-block; max-width: calc(100% - 3.4em); vertical-align: bottom; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pg-count { font-weight: 500; color: var(--muted); white-space: pre; }
+.pg-open { position: relative; }
+.pg-tag { display: none; position: absolute; top: 6px; left: 6px; font-size: 10px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase;
+  padding: 2px 6px; border-radius: 999px; background: var(--brand-navy, #1C2B4A); color: #fff; opacity: .85; }
+.pg.endless .pg-tag { display: block; }
+.pg.multi .pg-thumb { box-shadow: var(--shadow), 4px 4px 0 -1px var(--paper), 4px 4px 0 0 rgba(0,0,0,.12); }
+.pg.multi.stack3 .pg-thumb { box-shadow: var(--shadow), 4px 4px 0 -1px var(--paper), 4px 4px 0 0 rgba(0,0,0,.12), 8px 8px 0 -1px var(--paper), 8px 8px 0 0 rgba(0,0,0,.1); }
+
+/* Selecting notes to join */
+.select-bar { position: sticky; top: 0; z-index: 5; display: flex; align-items: center; gap: 10px; padding: 10px 16px; background: var(--bg-raised, var(--paper)); border-bottom: 1px solid var(--line, rgba(0,0,0,.08)); }
+.select-bar #select-count { flex: 1; font-weight: 600; }
+.pg-check { display: none; position: absolute; top: 6px; right: 6px; width: 24px; height: 24px; border-radius: 50%; border: 2px solid #fff; background: rgba(0,0,0,.25); box-shadow: 0 1px 3px rgba(0,0,0,.3); }
+#pages.selecting .pg-check { display: block; }
+#pages.selecting .pg-tag { display: none; }
+.pg.picked .pg-check { background: var(--highlight, #E05A00); }
+.pg.picked .pg-check::after { content: ''; position: absolute; left: 6px; top: 2px; width: 6px; height: 11px; border: solid #fff; border-width: 0 2.5px 2.5px 0; transform: rotate(45deg); }
+.pg.picked .pg-thumb { outline: 3px solid var(--highlight, #E05A00); outline-offset: 2px; }
+#pages.selecting .nb-more { visibility: hidden; }
+.join-list { list-style: none; margin: 4px 0 12px; padding: 0; display: grid; gap: 4px; }
+.join-list li { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 8px; background: var(--accent-soft, rgba(0,0,0,.04)); }
+.join-list .jn-num { width: 20px; text-align: center; font-weight: 700; color: var(--muted); }
+.join-list .jn-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.join-list .icon-btn { width: 32px; height: 32px; font-size: 16px; }
+dialog label.radio-row { flex-direction: row; align-items: center; gap: 10px; margin: 6px 0; font-size: 15px; }
+dialog label.radio-row input { width: auto; height: auto; margin: 0; }
+dialog .label { font-size: 14px; font-weight: 500; margin-top: 12px; }
+.toast-btn { margin-left: 10px; border: 0; background: transparent; color: var(--highlight, #FF8500); font: inherit; font-weight: 700; padding: 4px 6px; cursor: pointer; }
+#toast:has(.toast-btn) { pointer-events: auto; }

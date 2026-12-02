@@ -2,6 +2,7 @@ import * as ink from './ink.js';
 import * as store from './store.js';
 import * as fonts from './fonts.js';
 import * as colour from './colour.js';
+import { pageFileName } from './structure.js';
 
 const $ = s => document.querySelector(s);
 const $$ = s => [...document.querySelectorAll(s)];
@@ -32,6 +33,7 @@ const ICONS = {
   book: sv('<path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/>'),
   image: sv('<rect width="18" height="18" x="3" y="3" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/>'),
   trash: sv('<path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>'),
+  join: sv('<rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="9" rx="1"/><path d="M6.5 15v2a2 2 0 0 0 2 2h7a2 2 0 0 0 2-2v-2"/><path d="M12 19v3"/>'),
   edit: sv('<path d="M12 20h9"/><path d="M16.376 3.622a1 1 0 0 1 3.002 3.002L7.368 18.635a2 2 0 0 1-.855.506l-2.872.838a.5.5 0 0 1-.62-.62l.838-2.872a2 2 0 0 1 .506-.854z"/>'),
   fit: sv('<path d="M15 3h6v6"/><path d="M9 21H3v-6"/><path d="M21 3l-7 7"/><path d="M3 21l7-7"/>'),
   check: sv('<path d="M20 6 9 17l-5-5"/>'),
@@ -39,6 +41,7 @@ const ICONS = {
   info: sv('<circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/>'),
   palette: sv('<circle cx="13.5" cy="6.5" r="1.5"/><circle cx="17.5" cy="10.5" r="1.5"/><circle cx="8.5" cy="7.5" r="1.5"/><circle cx="6.5" cy="12.5" r="1.5"/><path d="M12 2a10 10 0 0 0 0 20c.93 0 1.5-.75 1.5-1.6 0-.42-.16-.8-.42-1.1-.27-.3-.43-.68-.43-1.1 0-.88.72-1.6 1.6-1.6H16a6 6 0 0 0 6-6C22 6 17.5 2 12 2Z"/>'),
   folder: sv('<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>'),
+  copy: sv('<rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>'),
   link: sv('<path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>')
 };
 function fillIcons(root = document) {
@@ -85,12 +88,40 @@ const S = {
   loadToken: 0
 };
 
+let selecting = null; // overview: ids of the notes picked to join, or null when not selecting
+
 // Post-its: the board is a notebook whose pages are square notes in a colour.
 const board = () => store.isBoard(S.nb);
 const noteOf = () => (board() ? (S.page && S.page.note) || ink.NOTE_COLOURS[0][1] : null);
 // Notes keep their own colour in dark mode; dark ink shows white on a dark note.
 const dk = () => (noteOf() ? ink.noteDark(noteOf()) : S.dark);
-const PW = () => ink.size(noteOf())[0], PH = () => ink.size(noteOf())[1];
+// A notebook's notes are one or more A4 page files, shown one under the other (S.note: see
+// store.noteInfo). Strokes are kept in note coordinates while editing: page p starts at p * PAGE_H.
+// A stroke belongs to the page it starts on. A post-it is one square.
+const layoutNow = () => (board() || !S.note ? null : { view: S.note.view, margin: S.note.margin, pages: S.note.pages.length });
+const ownerOf = st => Math.max(0, Math.min(ink.MAX_PAGES - 1, Math.floor((st.t === 'text' ? st.y + 1 : st.p[1]) / ink.PAGE_H)));
+// Pages the note needs: its files, and any page written on past them.
+function notePages() {
+  if (!S.note || board()) return 1;
+  let n = Math.max(S.note.pages.length, ink.contentPages(S.strokes));
+  for (const st of S.strokes) n = Math.max(n, ownerOf(st) + 1);
+  return Math.min(n, ink.MAX_PAGES);
+}
+// Pages shown: an endless note has a blank page after its writing to carry on into.
+function shownPages() {
+  const l = layoutNow();
+  if (!l) return 1;
+  const n = notePages();
+  return l.view === 'endless' ? Math.min(ink.MAX_PAGES, n + 1) : n;
+}
+const flatGeo = h => ({ view: 'endless', pages: 1, gap: 0, height: h, top: () => 0, pageAt: () => 0, toDisp: y => y, toNote: y => y });
+S.geo = flatGeo(ink.PAGE_H);
+function updateGeo() {
+  const l = layoutNow();
+  S.geo = l ? ink.geometry(l.view, shownPages()) : flatGeo(ink.size(noteOf())[1]);
+}
+const PW = () => ink.size(noteOf())[0], PH = () => S.geo.height;
+const pagesText = n => `${n} page${n === 1 ? '' : 's'}`;
 
 function show(view) {
   S.view = view;
@@ -114,7 +145,7 @@ function errorText(e) {
   console.error(e);
   if (e instanceof store.OfflineError) return 'You’re offline. Try again when you’re connected.';
   if (e instanceof store.AuthError) return 'Your sign-in has expired. Reload the app to sign in again.';
-  if (e instanceof store.NotConnectedError) return 'Google Drive needs to be reconnected.';
+  if (e instanceof store.NotConnectedError) return `${storeName()} needs to be reconnected.`;
   return e.message || 'Something went wrong.';
 }
 
@@ -187,17 +218,23 @@ const radioItem = (label, on, attrs = '') =>
 /* ---------- sync status ---------- */
 
 let INFO = { rootName: 'Notes' };
+// Where this person's notes are kept, in words.
+const PROVIDER_NAME = { google: 'Google Drive', onedrive: 'OneDrive' };
+const storeName = (p = INFO.provider) => PROVIDER_NAME[p] || 'Google Drive';
+const binName = () => (INFO.provider === 'onedrive' ? 'OneDrive recycle bin' : 'Google Drive bin');
 const STATUS = {
-  saved: ['ok', 'cloud', 'Saved to Drive'],
+  saved: ['ok', 'cloud', 'Saved'],
   pending: ['', 'sync', 'Saving…'],
   syncing: ['', 'sync', 'Saving…'],
   offline: ['warn', 'cloudoff', 'Offline · saved on this device'],
   auth: ['bad', 'alert', 'Sign in again'],
-  disconnected: ['bad', 'alert', 'Reconnect Drive'],
+  disconnected: ['bad', 'alert', 'Reconnect'],
   error: ['bad', 'alert', 'Sync problem · retry']
 };
 function renderStatus(s) {
   let [kind, icon, label] = STATUS[s] || STATUS.saved;
+  if (s === 'saved') label = `Saved to ${storeName()}`;
+  if (s === 'disconnected') label = `Reconnect ${storeName()}`;
   for (const el of $$('[data-status]')) {
     el.dataset.kind = kind;
     el.innerHTML = ICONS[icon] + `<span>${label}</span>`;
@@ -208,7 +245,7 @@ for (const el of $$('[data-status]')) {
   el.addEventListener('click', () => {
     const s = el.dataset.state;
     if (s === 'auth') location.reload();
-    else if (s === 'disconnected') location.href = '/auth/google/start';
+    else if (s === 'disconnected') location.href = `/auth/${INFO.provider || 'google'}/start`;
     else store.syncNow();
   });
 }
@@ -284,7 +321,7 @@ function wireCoverDialog(f, value, getName, onPick) {
 }
 
 function renderWhere() {
-  $('#where').textContent = `Each notebook is a folder in Google Drive › ${INFO.rootName || 'Notes'}, with one file per page.`;
+  $('#where').textContent = `Each notebook is a folder in ${storeName()} › ${INFO.rootName || 'Notes'}, with one file per page.`;
 }
 
 $('#nb-grid').addEventListener('click', async e => {
@@ -324,7 +361,7 @@ $('#nb-grid').addEventListener('click', async e => {
         } else {
           const ok = await dialog({
             title: `Delete “${name}”?`, confirm: 'Delete', danger: true,
-            body: '<p>The notebook folder moves to your Google Drive bin, where you can restore it for 30 days.</p>'
+            body: `<p>The notebook folder moves to your ${binName()}, where you can restore it for ${INFO.provider === 'onedrive' ? 'a while (30 days for personal accounts)' : '30 days'}.</p>`
           });
           if (ok) {
             try { await store.deleteNotebook(id); showLibrary(); } catch (err) { toast(errorText(err)); }
@@ -376,7 +413,8 @@ $('#lib-more').addEventListener('click', e => {
   openMenu(e.currentTarget,
     item('import', 'Import from Samsung Notes', '.sdocx files: handwriting becomes editable ink', 'data-a="samsung"') +
     item('sync', 'Sync now', '', 'data-a="sync"') +
-    item('link', 'Reconnect Google Drive', 'Use this if saving keeps failing', 'data-a="reconnect"') +
+    item('link', `Reconnect ${storeName()}`, 'Use this if saving keeps failing', 'data-a="reconnect"') +
+    storageItems() +
     '<div class="sep"></div>' + item('info', 'About Klad', '', 'data-a="about"'),
     m => {
       m.onclick = ev => {
@@ -386,10 +424,68 @@ $('#lib-more').addEventListener('click', e => {
         if (a.dataset.a === 'sync') store.syncNow();
         else if (a.dataset.a === 'samsung') pickSamsungFiles();
         else if (a.dataset.a === 'about') showAbout();
-        else location.href = '/auth/google/start';
+        else if (a.dataset.a === 'copy') startCopy(a.dataset.to);
+        else if (a.dataset.a === 'switch') switchStorage(a.dataset.to);
+        else location.href = `/auth/${INFO.provider || 'google'}/start`;
       };
     });
 });
+
+/* ---------- Google Drive and OneDrive ---------- */
+
+// Library ⋯ menu: copy everything to the other service, and switch to it.
+function storageItems() {
+  const ps = INFO.providers || {};
+  const other = INFO.provider === 'onedrive' ? 'google' : 'onedrive';
+  if (!ps[other] || !ps[other].available) return '';
+  return '<div class="sep"></div>' +
+    item('copy', `Copy everything to ${storeName(other)}`, `Your notes stay in ${storeName()} too`, `data-a="copy" data-to="${other}"`) +
+    (ps[other].connected ? item('link', `Switch to ${storeName(other)}`, 'Use the notes kept there', `data-a="switch" data-to="${other}"`) : '');
+}
+
+async function startCopy(to) {
+  const ps = INFO.providers || {};
+  if (!ps[to] || !ps[to].connected) {
+    const ok = await dialog({
+      title: `Copy to ${storeName(to)}`,
+      body: `<p>First, connect your ${esc(storeName(to))}. You’ll come back here to start copying.</p>`,
+      confirm: `Connect ${storeName(to)}`
+    });
+    if (ok) location.href = `/auth/${to}/start`;
+    return;
+  }
+  const ok = await dialog({
+    title: `Copy everything to ${storeName(to)}?`,
+    body: `<p>Every notebook, section, note and post-it is copied from ${esc(storeName())} to ${esc(storeName(to))}. Nothing is removed from ${esc(storeName())}.</p>
+      <p>If it stops part-way, run it again and it carries on where it stopped.</p>`,
+    confirm: 'Copy'
+  });
+  if (!ok) return;
+  show('loading');
+  const msg = t => { $('#loading p').textContent = t; };
+  let n;
+  try { n = await store.copyAll(to, msg); } catch (e) { toast(errorText(e), 8000); return showLibrary(); }
+  await showLibrary();
+  const sw = await dialog({
+    title: `Copied to ${storeName(to)}`,
+    body: `<p>${n} notebook${n === 1 ? '' : 's'} copied. Switch Klad to ${esc(storeName(to))} now? Notes you write after switching are saved there, and ${esc(storeName())} keeps the copy you have now.</p>`,
+    confirm: `Switch to ${storeName(to)}`, cancel: 'Not now'
+  });
+  if (sw) switchStorage(to);
+}
+
+async function switchStorage(to) {
+  try {
+    await flushSave();
+    await store.syncNow();
+    if (await store.hasUnsynced()) { toast('Some notes haven’t been saved online yet. Try again when you’re connected.'); return; }
+    await store.useStorage(to);
+  } catch (e) { toast(errorText(e)); return; }
+  settings.lastNb = null;
+  settings.lastPage = 0;
+  saveSettings();
+  location.replace('/');
+}
 
 /* ---------- about ---------- */
 
@@ -415,7 +511,7 @@ function showAbout() {
         <dt>Version</dt><dd>${esc(INFO.appVersion || '—')}</dd>
         <dt>Deployment</dt><dd>${versionHTML(INFO.version)}</dd>
         <dt>Signed in as</dt><dd>${esc(INFO.user || '—')}</dd>
-        <dt>Notes saved to</dt><dd>Google Drive › ${esc(INFO.rootName || 'Notes')}</dd>
+        <dt>Notes saved to</dt><dd>${esc(storeName())} › ${esc(INFO.rootName || 'Notes')}</dd>
         <dt>Source code</dt><dd>${src}</dd>
         <dt>Licence</dt><dd>GNU General Public License v3</dd>
       </dl></div>`
@@ -452,19 +548,22 @@ async function importSamsung(files) {
       const conv = await samsung.convert(file);
       for (const k of Object.keys(totals)) totals[k] += conv.report[k];
       const nb = await store.createNotebook(conv.name, 'narrow', SPINES[(done.length + 1) % SPINES.length]);
+      // The Samsung note becomes one endless note: its pages, one file each.
       const ids = [];
       for (let i = 0; i < conv.pages.length; i++) {
         msg(`Saving “${conv.name}”${label}: page ${i + 1} of ${conv.pages.length}…`);
-        const made = await store.apiCall(`/api/notebooks/${nb.id}/pages?name=${encodeURIComponent(`Page ${i + 1}.svg`)}`, {
-          method: 'POST', headers: { 'content-type': 'image/svg+xml' }, body: ink.toSVG(conv.pages[i], 'narrow')
+        const made = await store.apiCall(`/api/notebooks/${nb.id}/pages?name=${encodeURIComponent(pageFileName(conv.name, i))}`, {
+          method: 'POST', headers: { 'content-type': 'image/svg+xml' },
+          body: ink.toSVG(conv.pages[i], 'narrow', null, { view: 'pages', margin: false, pages: 1, fixed: true })
         });
         ids.push(made.id);
       }
+      const gid = 'n-' + crypto.randomUUID();
       await store.apiCall(`/api/notebooks/${nb.id}/manifest`, {
         method: 'PUT', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ manifest: { ...nb.manifest, pages: ids }, manifestId: nb.manifestId })
+        body: JSON.stringify({ manifest: { ...nb.manifest, v: 3, items: [gid], sections: {}, pages: [gid], notes: { [gid]: { title: conv.name, view: 'endless', margin: false, pages: ids } } }, manifestId: nb.manifestId })
       });
-      done.push(`${conv.name} (${ids.length} page${ids.length === 1 ? '' : 's'})`);
+      done.push(`${conv.name} (${pagesText(ids.length)})`);
     } catch (e) {
       console.error(e);
       failed.push(`${file.name}: ${errorText(e)}`);
@@ -524,6 +623,7 @@ async function openPages(id) {
 
 function showPages() {
   show('pages');
+  stopSelect();
   settings.lastPage = -1; // reopen the app on the overview
   saveSettings();
   thumbCache.clear();
@@ -531,8 +631,16 @@ function showPages() {
 }
 
 function pageTitle(id, i) {
-  const f = S.nb.files.find(x => x.id === id);
-  return f ? f.name.replace(/\.svg$/i, '') : `Page ${i + 1}`;
+  if (board()) {
+    const f = S.nb.files.find(x => x.id === id);
+    return f ? f.name.replace(/\.svg$/i, '') : `Note ${i + 1}`;
+  }
+  return store.noteInfo(S.nb, id).title;
+}
+// Title (pages), straight from the notebook's manifest.
+function cardLabelHTML(id) {
+  const n = store.noteInfo(S.nb, id);
+  return `<span class="pg-title">${esc(n.title)}</span><span class="pg-count"> (${n.pages.length})</span>`;
 }
 function sectionName(id) {
   const s = (S.nb.sections || []).find(x => x.id === id);
@@ -543,17 +651,21 @@ const collapsed = () => (settings.collapsed ||= {});
 let gridToken = 0;
 function renderPages() {
   if (!S.nb || drag) return;
+  if (press) { refreshGridSoon(); return; } // a finger is holding a card (about to drag): redraw after
   const token = ++gridToken;
   $('#pages').classList.toggle('board', board());
   $('#pages-kind').textContent = board() ? 'Board' : 'Notebook';
   $('#pages-name').textContent = board() ? 'Post-its' : S.nb.name;
+  $('#pages-select').hidden = board();
   const st = store.structure(S.nb);
   S.order = st.pages;
   const card = id => {
     const i = S.order.indexOf(id), name = pageTitle(id, i);
-    return `<div class="pg" data-id="${esc(id)}">
-      <button type="button" class="pg-open" data-page="${i}" aria-label="Open ${esc(name)}"><canvas class="pg-thumb"></canvas></button>
-      <span class="pg-name">${esc(name)}</span>
+    const info = board() ? null : store.noteInfo(S.nb, id);
+    const cls = info ? `${info.view === 'endless' ? ' endless' : ''}${info.pages.length > 1 ? ' multi' : ''}${info.pages.length > 2 ? ' stack3' : ''}` : '';
+    return `<div class="pg${cls}${selecting && selecting.has(id) ? ' picked' : ''}" data-id="${esc(id)}">
+      <button type="button" class="pg-open" data-page="${i}" aria-label="Open ${esc(name)}"><canvas class="pg-thumb"></canvas><span class="pg-tag">Endless</span><span class="pg-check" aria-hidden="true"></span></button>
+      <span class="pg-name">${info ? cardLabelHTML(id) : esc(name)}</span>
       <button type="button" class="icon-btn nb-more" data-pgmore="${i}" aria-label="Options for ${esc(name)}" aria-haspopup="menu" data-icon="more"></button>
     </div>`;
   };
@@ -565,10 +677,10 @@ function renderPages() {
       <div class="sec-head">
         <button type="button" class="sec-toggle" data-sectoggle aria-expanded="${!shut}" aria-label="${shut ? 'Show' : 'Hide'} pages in ${esc(name)}" data-icon="forward"></button>
         <span class="sec-name">${esc(name)}</span>
-        <span class="sec-count">${pages.length} page${pages.length === 1 ? '' : 's'}</span>
+        <span class="sec-count">${pages.length} note${pages.length === 1 ? '' : 's'}</span>
         <button type="button" class="icon-btn" data-secmore aria-label="Options for section ${esc(name)}" aria-haspopup="menu" data-icon="more"></button>
       </div>
-      <div class="pg-grid sec-list" data-list="${esc(id)}" data-empty="Drag pages here, or use ⋯ › Add page">${pages.map(card).join('')}</div>
+      <div class="pg-grid sec-list" data-list="${esc(id)}" data-empty="Drag notes here, or use ⋯ › Add note">${pages.map(card).join('')}</div>
     </section>`;
   }).join('');
   fillIcons(grid);
@@ -588,14 +700,14 @@ async function drawThumb(card, id, token) {
   let t = thumbCache.get(id);
   if (!t) {
     let rec;
-    try { rec = await store.loadPage(S.nb, id); } catch { return; }
+    const info = board() ? null : store.noteInfo(S.nb, id);
+    try { rec = await store.loadPage(S.nb, info ? info.pages[0] : id); } catch { return; }
     if (token !== gridToken || !card.isConnected) return;
-    if (rec.name) card.querySelector('.pg-name').textContent = rec.name.replace(/\.svg$/i, '');
-    t = { strokes: rec.strokes || [], note: board() ? rec.note || ink.NOTE_COLOURS[0][1] : null };
+    t = { strokes: rec.strokes || [], note: board() ? rec.note || ink.NOTE_COLOURS[0][1] : null, margin: info ? info.margin : true };
     thumbCache.set(id, t); // cleared whenever the overview is opened or a sync changes pages
   }
   const c = card.querySelector('canvas');
-  const [pw, ph] = ink.size(t.note);
+  const [pw, ph] = ink.size(t.note); // a note's first page
   const w = c.clientWidth || 160, dpr = window.devicePixelRatio || 1;
   c.width = Math.round(w * dpr);
   c.height = Math.round(w * dpr * ph / pw);
@@ -603,8 +715,8 @@ async function drawThumb(card, id, token) {
   const k = c.width / pw;
   ctx.setTransform(k, 0, 0, k, 0, 0);
   const dark = t.note ? ink.noteDark(t.note) : S.dark;
-  ink.drawPaper(ctx, spacing(), { dark, lines: true, note: t.note });
-  ink.drawStrokes(ctx, t.strokes, { dark });
+  ink.drawPaper(ctx, spacing(), { dark, lines: true, note: t.note, margin: t.margin });
+  ink.drawStrokes(ctx, t.strokes.filter(s => ink.strokeBox(s).y < ph), { dark });
 }
 
 function openPageFromGrid(i) {
@@ -636,7 +748,7 @@ async function addSection() {
     const r = await store.createSection(S.nb.id, name);
     S.nb = r.nb;
     renderPages();
-  } catch (e) { toast(e instanceof store.OfflineError ? 'Sections are folders in Google Drive, so making one needs a connection.' : errorText(e)); }
+  } catch (e) { toast(e instanceof store.OfflineError ? `Sections are folders in ${storeName()}, so making one needs a connection.` : errorText(e)); }
 }
 
 async function addPageIn(sectionId) {
@@ -665,7 +777,7 @@ function noteMenu(more) {
     m.onclick = async ev => {
       if (!ev.target.closest('[data-a="del"]')) return;
       closeMenu();
-      if (!(await dialog({ title: 'Delete this post-it?', body: '<p>Its file moves to your Google Drive bin.</p>', confirm: 'Delete', danger: true }))) return;
+      if (!(await dialog({ title: 'Delete this post-it?', body: `<p>Its file moves to your ${binName()}.</p>`, confirm: 'Delete', danger: true }))) return;
       S.nb = await store.deletePage(S.nb.id, id);
       S.order = store.pageOrder(S.nb);
       renderPages();
@@ -688,20 +800,24 @@ function pageMenu(more) {
   const st = store.structure(S.nb);
   const here = st.where.get(id) || null;
   const targets = [...(here ? [[null, 'Not in a section']] : []), ...st.items.filter(x => st.sections[x] && x !== here).map(x => [x, sectionName(x)])];
-  const html = targets.map(([sid, label], n) => item('folder', `Move to ${label}`, '', `data-a="move" data-n="${n}"`)).join('') +
-    item('trash', 'Delete page', '', 'data-a="del"', 'danger');
+  const html = item('edit', 'Rename', '', 'data-a="rename"') +
+    item('join', 'Join with other notes…', '', 'data-a="join"') +
+    targets.map(([sid, label], n) => item('folder', `Move to ${label}`, '', `data-a="move" data-n="${n}"`)).join('') +
+    item('trash', 'Delete note', '', 'data-a="del"', 'danger');
   openMenu(more, html, m => {
     m.onclick = async ev => {
       const a = ev.target.closest('[data-a]');
       if (!a) return;
       closeMenu();
+      if (a.dataset.a === 'rename') return renameNote(id, i);
+      if (a.dataset.a === 'join') { startSelect(); return togglePick(document.querySelector(`.pg[data-id="${CSS.escape(id)}"]`)); }
       if (a.dataset.a === 'move') {
         const [sid] = targets[+a.dataset.n];
         S.nb = await store.movePageTo(S.nb.id, id, sid);
         if (sid) { delete collapsed()[sid]; saveSettings(); }
         return renderPages();
       }
-      const ok = await dialog({ title: `Delete “${name}”?`, body: '<p>The page file moves to your Google Drive bin.</p>', confirm: 'Delete page', danger: true });
+      const ok = await dialog({ title: `Delete “${name}”?`, body: `<p>The note’s page files move to your ${binName()}.</p>`, confirm: 'Delete note', danger: true });
       if (!ok) return;
       S.nb = await store.deletePage(S.nb.id, id);
       S.order = store.pageOrder(S.nb);
@@ -732,20 +848,20 @@ function sectionMenu(btn) {
         if (count) {
           keep = await dialog({
             title: `Delete “${name}”?`, confirm: 'Delete section', danger: true,
-            body: `<p>The section’s folder moves to your Google Drive bin.</p>
+            body: `<p>The section’s folder moves to your ${binName()}.</p>
               <label class="radio"><input type="radio" name="keep" value="1" checked> Keep its ${count} page${count === 1 ? '' : 's'} in the notebook</label>
               <label class="radio"><input type="radio" name="keep" value="0"> Delete the pages too</label>`,
             read: f => f.keep.value === '1'
           });
           if (keep === null) return;
-        } else if (!(await dialog({ title: `Delete “${name}”?`, body: '<p>The empty section’s folder moves to your Google Drive bin.</p>', confirm: 'Delete section', danger: true }))) return;
+        } else if (!(await dialog({ title: `Delete “${name}”?`, body: `<p>The empty section’s folder moves to your ${binName()}.</p>`, confirm: 'Delete section', danger: true }))) return;
         S.nb = await store.deleteSection(S.nb.id, sid, keep);
         delete collapsed()[sid];
         saveSettings();
         S.order = store.pageOrder(S.nb);
         await ensureAPage();
         renderPages();
-      } catch (e) { toast(e instanceof store.OfflineError ? 'Sections are folders in Google Drive, so this needs a connection.' : errorText(e)); }
+      } catch (e) { toast(e instanceof store.OfflineError ? `Sections are folders in ${storeName()}, so this needs a connection.` : errorText(e)); }
     };
   });
 }
@@ -753,6 +869,7 @@ function sectionMenu(btn) {
 $('#pg-grid').addEventListener('click', e => {
   if (dragJustEnded) { e.preventDefault(); e.stopPropagation(); return; }
   const open = e.target.closest('[data-page]');
+  if (open && selecting) return togglePick(open.closest('.pg'));
   if (open) return openPageFromGrid(+open.dataset.page);
   const more = e.target.closest('[data-pgmore]');
   if (more) return pageMenu(more);
@@ -772,7 +889,7 @@ $('#pages-add').addEventListener('click', async e => {
     const id = await newNote();
     return openPageFromGrid(S.order.indexOf(id));
   }
-  openMenu(e.currentTarget, item('addpage', 'New page', '', 'data-a="page"') + item('folder', 'New section', 'A folder in this notebook', 'data-a="section"'), m => {
+  openMenu(e.currentTarget, item('addpage', 'New note', '', 'data-a="page"') + item('folder', 'New section', 'A folder in this notebook', 'data-a="section"'), m => {
     m.onclick = ev => {
       const a = ev.target.closest('[data-a]');
       if (!a) return;
@@ -781,7 +898,109 @@ $('#pages-add').addEventListener('click', async e => {
     };
   });
 });
-$('#pages-back').addEventListener('click', () => showLibrary());
+$('#pages-back').addEventListener('click', () => { stopSelect(); showLibrary(); });
+
+async function renameNote(id, i) {
+  const v = await askName('Rename note', pageTitle(id, i), 'Rename');
+  if (!v) return;
+  S.nb = (await store.setNote(S.nb.id, id, { title: v })).nb;
+  S.order = store.pageOrder(S.nb);
+  thumbCache.clear();
+  renderPages();
+}
+
+/* ---------- selecting & joining notes ---------- */
+
+function startSelect() {
+  if (board()) return;
+  selecting = new Set();
+  $('#pages').classList.add('selecting');
+  $('#select-bar').hidden = false;
+  updateSelectBar();
+}
+function stopSelect() {
+  selecting = null;
+  $('#pages').classList.remove('selecting');
+  $('#select-bar').hidden = true;
+  document.querySelectorAll('.pg.picked').forEach(c => c.classList.remove('picked'));
+}
+function togglePick(card) {
+  if (!card || !selecting) return;
+  const id = card.dataset.id;
+  if (selecting.has(id)) selecting.delete(id); else selecting.add(id);
+  card.classList.toggle('picked', selecting.has(id));
+  updateSelectBar();
+}
+function updateSelectBar() {
+  const n = selecting ? selecting.size : 0;
+  $('#select-count').textContent = n ? `${n} note${n === 1 ? '' : 's'} selected` : 'Tap notes to select them';
+  $('#select-join').disabled = n < 2;
+  $('#select-join').textContent = n >= 2 ? `Join ${n}` : 'Join';
+}
+$('#pages-select').addEventListener('click', () => (selecting ? stopSelect() : startSelect()));
+$('#select-cancel').addEventListener('click', stopSelect);
+$('#select-join').addEventListener('click', () => joinDialog([...selecting]));
+
+async function joinDialog(picked) {
+  // Notebook order by default; the list can be reordered.
+  let order = S.order.filter(id => picked.includes(id));
+  const info = id => ({ pages: store.noteInfo(S.nb, id).pages.length });
+  const rowsHTML = () => order.map((id, k) => `<li data-id="${esc(id)}"><span class="jn-num">${k + 1}</span>
+      <span class="jn-name">${esc(pageTitle(id, S.order.indexOf(id)))}${info(id).pages ? ` <span class="muted">(${info(id).pages})</span>` : ''}</span>
+      <button type="button" class="icon-btn" data-up aria-label="Move up" ${k ? '' : 'disabled'}>↑</button>
+      <button type="button" class="icon-btn" data-down aria-label="Move down" ${k < order.length - 1 ? '' : 'disabled'}>↓</button></li>`).join('');
+  const total = () => order.reduce((n, id) => n + (info(id).pages || 1), 0);
+  const res = await dialog({
+    title: `Join ${order.length} notes`,
+    confirm: 'Join',
+    body: `<label>Title<input type="text" name="title" maxlength="120" value="${esc(pageTitle(order[0], 0))}" required></label>
+      <div class="label">Order</div><ol class="join-list">${rowsHTML()}</ol>
+      <div class="label">View</div>
+      <label class="radio-row"><input type="radio" name="view" value="endless" checked> Endless</label>
+      <label class="radio-row"><input type="radio" name="view" value="pages"> A4 pages</label>
+      <p class="hint" data-total>Each note starts on a new page: ${pagesText(total())} in all. The pages stay as they are; you can undo straight after.</p>`,
+    setup: f => {
+      const list = f.querySelector('.join-list');
+      list.addEventListener('click', ev => {
+        const b = ev.target.closest('[data-up], [data-down]');
+        if (!b) return;
+        ev.preventDefault();
+        const k = order.indexOf(b.closest('li').dataset.id), to = k + (b.hasAttribute('data-up') ? -1 : 1);
+        [order[k], order[to]] = [order[to], order[k]];
+        list.innerHTML = rowsHTML();
+      });
+    },
+    read: f => ({ title: f.title.value.trim(), view: f.view.value })
+  });
+  if (!res) return;
+  stopSelect();
+  toast('Joining…', 20000);
+  try {
+    await flushSave();
+    const joined = await store.joinNotes(S.nb.id, order, res);
+    S.nb = joined.nb;
+    S.order = store.pageOrder(S.nb);
+    thumbCache.clear();
+    renderPages();
+    toastAction(`Joined into “${res.title || pageTitle(order[0], 0)}”.`, 'Undo', async () => {
+      S.nb = await store.undoJoin(S.nb.id, joined);
+      S.order = store.pageOrder(S.nb);
+      thumbCache.clear();
+      renderPages();
+    }, 10000);
+  } catch (e) { toast(errorText(e)); }
+}
+
+// A toast with a button (Undo).
+function toastAction(msg, label, fn, ms = 8000) {
+  toast(msg, ms);
+  const t = $('#toast'), b = document.createElement('button');
+  b.type = 'button';
+  b.className = 'toast-btn';
+  b.textContent = label;
+  b.onclick = () => { t.hidden = true; fn(); };
+  t.append(' ', b);
+}
 
 /* ---------- drag to reorder ---------- */
 // Mouse: press and move. Pen and touch: press and hold, then move (a quick swipe still scrolls).
@@ -796,7 +1015,7 @@ function dragSource(target) {
 }
 
 $('#pg-grid').addEventListener('pointerdown', e => {
-  if (drag || e.button > 0) return;
+  if (drag || e.button > 0 || selecting) return;
   const src = dragSource(e.target);
   if (!src) return;
   const el = src.classList.contains('sec-head') ? src.parentElement : src;
@@ -929,60 +1148,150 @@ function refreshGridSoon() {
 function pageLabel() {
   const total = S.order.length;
   $('#page-count').textContent = `${S.index + 1} / ${total}`;
-  const rec = S.page;
-  const name = rec && rec.name ? rec.name.replace(/\.svg$/i, '') : `Page ${S.index + 1}`;
+  const name = S.note ? S.note.title : `Note ${S.index + 1}`;
   const sec = S.nb && S.order[S.index] ? store.structure(S.nb).where.get(S.order[S.index]) : null;
-  $('#page-name').textContent = sec ? `${sectionName(sec)} · ${name}` : name;
+  const count = S.note && !board() ? ` (${notePages()})` : '';
+  $('#page-name').textContent = (sec ? `${sectionName(sec)} · ` : '') + name + count;
+  $('#page-name').title = board() ? '' : 'Rename this note';
   $('#prev').disabled = S.index <= 0;
   $('#next').disabled = S.index >= total - 1;
 }
 
+// Opens note i: its page files load, the ones in view first, and the rest after.
 async function goToPage(i) {
-  if (S.page) await flushSave();
+  if (S.note) await leaveNote();
   const token = ++S.loadToken;
   S.index = i;
   const id = S.order[i];
-  pageLabel();
-  let rec;
-  try { rec = await store.loadPage(S.nb, id); } catch (e) { toast(errorText(e)); return; }
-  if (token !== S.loadToken) return;
-  if (!rec.name) {
-    const f = S.nb.files.find(x => x.id === rec.id);
-    rec.name = f ? f.name : `Page ${i + 1}.svg`;
-  }
-  S.page = rec;
-  S.strokes = rec.strokes || [];
+  S.note = store.noteInfo(S.nb, id);
+  S.recs = S.note.pages.map(() => null);
+  S.saved = [];
+  S.strokes = [];
   S.undo = [];
   S.redo = [];
   S.selection = null;
+  S.page = null;
+  pageLabel();
+  let first;
+  try { first = await store.loadPage(S.nb, S.note.pages[0]); } catch (e) { toast(errorText(e)); return; }
+  if (token !== S.loadToken) return;
+  S.page = first;
+  adoptPage(0, first);
   settings.lastPage = i;
   saveSettings();
   pageLabel();
   layout();
   renderOptions();
   updateUndo();
-  if (rec.missing) toast('This page hasn’t been downloaded to this device yet. Connect to load it.');
-  if (rec.unreadable) toast('This page file wasn’t made by Klad, so it can’t be edited here.');
+  if (first.missing) toast('This note hasn’t been downloaded to this device yet. Connect to load it.');
+  if (first.unreadable) toast('This note’s file wasn’t made by Klad, so it can’t be edited here.');
+  loadRest(token);
 }
 
-$('#back').addEventListener('click', async () => { await flushSave(); store.syncNow(); S.page = null; showPages(); });
+// A page's strokes join the note's (moved down to where the page is).
+function adoptPage(p, rec) {
+  S.recs[p] = rec;
+  const off = p * ink.PAGE_H;
+  const list = (rec.strokes || []).map(st => (off ? ink.translated(st, 0, off) : st));
+  S.saved[p] = list;
+  if (!list.length) return;
+  S.strokes = [...S.strokes, ...list];
+  // Undo and redo keep working across a page that arrived meanwhile.
+  S.undo = S.undo.map(a => [...a, ...list]);
+  S.redo = S.redo.map(a => [...a, ...list]);
+}
+const loaded = p => !S.recs || p >= S.recs.length || !!S.recs[p];
+const allLoaded = () => !S.recs || S.recs.every(Boolean);
+
+async function loadRest(token) {
+  const order = S.recs.map((_, p) => p).filter(p => !S.recs[p]);
+  // Pages near what's on screen first.
+  const mid = S.geo.pageAt((win.y0 + win.y1) / 2);
+  order.sort((a, b) => Math.abs(a - mid) - Math.abs(b - mid));
+  for (const p of order) {
+    if (token !== S.loadToken) return;
+    let rec;
+    try { rec = await store.loadPage(S.nb, S.note.pages[p]); } catch (e) { console.warn(e); continue; }
+    if (token !== S.loadToken || S.recs[p]) return;
+    adoptPage(p, rec);
+    checkGrowth();
+    renderPaper();
+    renderInk();
+    pageLabel();
+  }
+}
+async function loadAll() {
+  for (let p = 0; p < S.recs.length; p++) {
+    if (S.recs[p]) continue;
+    const rec = await store.loadPage(S.nb, S.note.pages[p]);
+    if (rec.missing) throw new Error('Some pages of this note aren’t on this device yet. Connect to the internet and try again.');
+    if (!S.recs[p]) adoptPage(p, rec);
+  }
+}
+
+// Leaving a note: save it, and drop blank pages at the end of an endless note.
+async function leaveNote() {
+  await flushSave();
+  if (!S.note || board() || S.note.view !== 'endless' || !allLoaded()) return;
+  const owned = splitByPage();
+  const reach = ink.contentPages(S.strokes);
+  for (let p = S.note.pages.length - 1; p > 0 && p >= reach && !(owned[p] || []).length; p--) {
+    S.nb = await store.removeNotePage(S.nb.id, S.note.id, S.note.pages[p]);
+    S.note.pages.pop();
+    S.recs.pop();
+  }
+}
+
+function splitByPage() {
+  const out = [];
+  for (const st of S.strokes) (out[ownerOf(st)] ||= []).push(st);
+  return out;
+}
+
+// A note of one page on its own gets a new id when it first gets a title, layout or second page.
+function adoptNoteId(id) {
+  if (!S.note || id === S.note.id) return;
+  const i = S.order.indexOf(S.note.id);
+  S.note.id = id;
+  S.order = store.pageOrder(S.nb);
+  S.index = Math.max(0, S.order.indexOf(id));
+  if (i < 0) pageLabel();
+}
+
+$('#page-name').addEventListener('click', async () => {
+  if (!S.note || board() || (S.page && S.page.unreadable)) return;
+  const v = await askName('Rename note', S.note.title, 'Rename');
+  if (!v || !S.note) return;
+  const r = await store.setNote(S.nb.id, S.note.id, { title: v });
+  S.nb = r.nb;
+  adoptNoteId(r.noteId);
+  S.note.title = store.noteInfo(S.nb, r.noteId).title;
+  pageLabel();
+  refreshGridSoon();
+});
+
+$('#back').addEventListener('click', async () => { await leaveNote(); store.syncNow(); S.page = null; S.note = null; showPages(); });
 $('#prev').addEventListener('click', () => { if (S.index > 0) goToPage(S.index - 1); });
 $('#next').addEventListener('click', () => { if (S.index < S.order.length - 1) goToPage(S.index + 1); });
 $('#add-page').addEventListener('click', async () => {
-  await flushSave();
+  await leaveNote();
   if (board()) { const id = await newNote(S.order[S.index]); return goToPage(S.order.indexOf(id)); }
   const r = await store.addPage(S.nb.id, S.order[S.index]);
   S.nb = r.nb;
   S.order = store.pageOrder(S.nb);
+  S.note = null;
   goToPage(S.order.indexOf(r.id));
 });
 
 store.on('pageId', (oldId, newId, nb) => {
   if (!S.nb || nb.id !== S.nb.id) return;
   S.nb = nb;
-  if (S.page && S.page.id === oldId) S.page.id = newId;
+  if (S.note) {
+    S.note.pages = S.note.pages.map(p => (p === oldId ? newId : p));
+    if (S.note.id === oldId) S.note.id = newId;
+  }
   S.order = store.pageOrder(nb);
-  const i = S.order.indexOf(S.page ? S.page.id : '');
+  const i = S.order.indexOf(S.note ? S.note.id : '');
   if (i >= 0) S.index = i;
   pageLabel();
   refreshGridSoon();
@@ -992,7 +1301,7 @@ store.on('notebook', nb => {
   S.nb = nb;
   $('#nb-name').textContent = nb.name;
   S.order = store.pageOrder(nb);
-  const i = S.order.indexOf(S.page ? S.page.id : '');
+  const i = S.order.indexOf(S.note ? S.note.id : '');
   if (i >= 0) S.index = i;
   else S.index = Math.min(S.index, S.order.length - 1);
   pageLabel();
@@ -1002,17 +1311,19 @@ store.on('conflict', (origId, copyId, nb) => {
   if (!S.nb || nb.id !== S.nb.id) return;
   S.nb = nb;
   S.order = store.pageOrder(nb);
-  if (S.page && S.page.id === origId) {
+  if (S.note && S.note.pages.includes(origId)) {
     clearTimeout(saveTimer);
     saveTimer = null;
+    const id = S.note.id;
+    S.note = null;
     S.page = null;
-    toast('This page was also changed on another device. Your version was kept as a separate page right after it.', 6000);
-    goToPage(S.order.indexOf(origId));
+    toast('A page of this note was also changed on another device. Your version was kept as a separate note right after it.', 6000);
+    goToPage(Math.max(0, S.order.indexOf(id)));
   } else pageLabel();
   refreshGridSoon();
 });
 store.on('storage', () => {
-  toast('This browser isn’t letting Klad save on the device, so notes go straight to Drive and won’t be available offline.', 8000);
+  toast(`This browser isn’t letting Klad save on the device, so notes go straight to ${storeName()} and won’t be available offline.`, 8000);
 });
 store.on('notebookGone', id => {
   if (S.nb && S.nb.id === id && S.view === 'editor') { toast('This notebook was deleted.'); showLibrary(); }
@@ -1025,17 +1336,44 @@ function scheduleSave() {
   clearTimeout(saveTimer);
   saveTimer = setTimeout(() => flushSave(true), 400);
 }
-// auto: the save timer (typing carries on). Otherwise you're leaving the page or exporting, so any
+// auto: the save timer (typing carries on). Otherwise you're leaving the note or exporting, so any
 // text being typed is finished first.
-async function flushSave(auto = false) {
+// Each page file is saved only if its strokes changed. Writing past the last page adds pages.
+let saving = Promise.resolve();
+function flushSave(auto = false) {
   if (!auto) finishText();
-  if (!saveTimer) return;
+  if (!saveTimer) return saving;
   clearTimeout(saveTimer);
   saveTimer = null;
-  if (S.page) {
-    S.page.strokes = S.strokes;
-    await store.savePage(S.page);
+  saving = saving.then(saveNote).catch(e => { console.error(e); toast(errorText(e)); });
+  return saving;
+}
+async function saveNote() {
+  if (!S.note || !S.recs || !S.recs[0]) return;
+  const note = S.note;
+  const owned = splitByPage();
+  const need = board() ? 1 : notePages();
+  while (note.pages.length < need) {
+    const r = await store.addNotePage(S.nb.id, note.id);
+    S.nb = r.nb;
+    if (S.note === note) adoptNoteId(r.noteId); else note.id = r.noteId;
+    note.pages.push(r.pageId);
+    S.recs.push(await store.loadPage(S.nb, r.pageId));
+    S.saved.push([]);
   }
+  const same = (a = [], b = []) => a.length === b.length && a.every((x, k) => x === b[k]);
+  for (let p = 0; p < note.pages.length; p++) {
+    const rec = S.recs[p];
+    if (!rec) continue; // not loaded: nothing on it changed
+    const mine = board() ? S.strokes : owned[p] || [];
+    if (same(mine, S.saved[p]) && !rec.restyled) continue;
+    const off = p * ink.PAGE_H;
+    rec.strokes = off ? mine.map(st => ink.translated(st, 0, -off)) : mine;
+    delete rec.restyled;
+    S.saved[p] = mine;
+    await store.savePage(rec);
+  }
+  if (S.note === note) pageLabel();
 }
 document.addEventListener('visibilitychange', async () => {
   if (document.visibilityState === 'hidden') { await flushSave(); store.syncNow(); }
@@ -1052,7 +1390,7 @@ function fitScale() {
   const w = scroller.clientWidth - (window.innerWidth <= 640 ? 16 : 32);
   let k = w / PW();
   // A post-it fits the screen both ways, so the whole note is in view without scrolling.
-  if (noteOf()) k = Math.min(k, (scroller.clientHeight - (window.innerWidth <= 640 ? 120 : 72)) / PH());
+  if (noteOf()) k = Math.min(k, (scroller.clientHeight - (window.innerWidth <= 640 ? 120 : 72)) / ink.NOTE);
   return Math.max(0.3, Math.min(k, 1.6));
 }
 
@@ -1070,40 +1408,108 @@ function ctxFor(c) {
   // Note: no "desynchronized" low-latency mode. On some Android phones it makes the top layer
   // opaque, which covers the whole page in black.
   const ctx = c.getContext('2d');
-  ctx.setTransform(c._k, 0, 0, c._k, 0, 0);
+  ctx.setTransform(c._k, 0, 0, c._k, 0, -win.y0 * c._k);
   return ctx;
+}
+
+// A long note is far taller than a canvas can be, so the canvases cover only the part of the note
+// around what's on screen (in note-display units), and are redrawn as you scroll.
+const win = { y0: 0, y1: ink.PAGE_H };
+function wantWindow() {
+  const H = PH(), viewH = scroller.clientHeight / S.scale;
+  if (H <= viewH * 2.5) return [0, H];
+  const top = (scroller.getBoundingClientRect().top - pageEl.getBoundingClientRect().top) / S.scale;
+  const over = viewH * 0.75;
+  return [Math.max(0, top - over), Math.min(H, top + viewH + over)];
 }
 
 function cssSize() {
   const w = PW() * S.scale, h = PH() * S.scale;
   pageEl.style.width = w + 'px';
   pageEl.style.height = h + 'px';
-  for (const c of [cPaper, cInk, cLive]) { c.style.width = w + 'px'; c.style.height = h + 'px'; }
+  // Separate A4 sheets show the background between them.
+  const sheets = S.geo.gap > 0;
+  pageEl.classList.toggle('sheets', sheets);
+  pageEl.style.backgroundImage = sheets
+    ? `repeating-linear-gradient(to bottom, var(--paper) 0, var(--paper) ${ink.PAGE_H * S.scale}px, transparent ${ink.PAGE_H * S.scale}px, transparent ${(ink.PAGE_H + S.geo.gap) * S.scale}px)`
+    : '';
+  for (const c of [cPaper, cInk, cLive]) {
+    c.style.width = w + 'px';
+    c.style.top = win.y0 * S.scale + 'px';
+    c.style.height = (win.y1 - win.y0) * S.scale + 'px';
+  }
   if (editing) styleEditor();
   return [w, h];
 }
 
 function layout() {
   S.scale = fitScale() * S.zoom;
-  const [w, h] = cssSize();
-  for (const c of [cPaper, cInk, cLive]) setCanvas(c, w, h);
+  updateGeo();
+  [win.y0, win.y1] = wantWindow();
+  const [w] = cssSize();
+  for (const c of [cPaper, cInk, cLive]) setCanvas(c, w, (win.y1 - win.y0) * S.scale);
   renderPaper();
   renderInk();
   drawLive();
+}
+
+// Scrolling a long note: redraw around the new position before the edge of the drawn part shows.
+let winQueued = false;
+scroller.addEventListener('scroll', () => {
+  if (winQueued || S.view !== 'editor' || !S.page) return;
+  winQueued = true;
+  requestAnimationFrame(() => {
+    winQueued = false;
+    if (act || pinch) return;
+    const viewH = scroller.clientHeight / S.scale, slack = viewH * 0.3;
+    const top = (scroller.getBoundingClientRect().top - pageEl.getBoundingClientRect().top) / S.scale;
+    const nearTop = win.y0 > 0 && top < win.y0 + slack;
+    const nearEnd = win.y1 < PH() && top + viewH > win.y1 - slack;
+    if (nearTop || nearEnd) layoutWindow();
+  });
+}, { passive: true });
+function layoutWindow() {
+  [win.y0, win.y1] = wantWindow();
+  const [w] = cssSize();
+  for (const c of [cPaper, cInk, cLive]) setCanvas(c, w, (win.y1 - win.y0) * S.scale);
+  renderPaper();
+  renderInk();
+  drawLive();
+}
+
+// The note grew (or shrank) as you wrote: resize, keeping your place.
+function checkGrowth() {
+  if (board() || !S.page) return;
+  const n = shownPages();
+  if (n === S.geo.pages) return;
+  const sl = scroller.scrollLeft, st = scroller.scrollTop;
+  updateGeo();
+  pageEl.style.height = PH() * S.scale + 'px';
+  scroller.scrollLeft = sl;
+  scroller.scrollTop = st;
+  layoutWindow();
+  pageLabel();
 }
 
 function spacing() { return (S.nb && S.nb.manifest.lineSpacing) || 'narrow'; }
 
 function renderPaper() {
   const ctx = ctxFor(cPaper);
-  ink.drawPaper(ctx, spacing(), { dark: dk(), lines: true, note: noteOf() });
+  ctx.clearRect(0, win.y0, PW(), win.y1 - win.y0);
+  const l = layoutNow();
+  ink.drawPaper(ctx, spacing(), { dark: dk(), lines: true, note: noteOf(), margin: l ? l.margin : true, g: l ? S.geo : null, from: win.y0, to: win.y1 });
 }
 function renderInk(skip) {
   const ctx = ctxFor(cInk);
-  ctx.clearRect(0, 0, PW(), PH());
+  ctx.clearRect(0, win.y0, PW(), win.y1 - win.y0);
   if (editing && editing.item) skip = new Set([...(skip || []), editing.item]); // shown in the typing box instead
-  ink.drawStrokes(ctx, S.strokes, { dark: dk(), skip });
+  if (S.geo.gap) { ink.drawNoteInk(ctx, S.strokes, S.geo, { dark: dk(), skip, from: win.y0, to: win.y1 }); return; }
+  const near = S.strokes.length > 200 ? S.strokes.filter(s => { const b = ink.strokeBox(s); return b.y < win.y1 && b.y + b.h > win.y0; }) : S.strokes;
+  ink.drawStrokes(ctx, near, { dark: dk(), skip });
 }
+// In the A4 pages view, things on page p are drawn moved down by the gaps above it.
+const offFor = p => (S.geo.gap ? S.geo.top(p) - p * ink.PAGE_H : 0);
+const pageOfY = y => Math.max(0, Math.min(S.geo.pages - 1, Math.floor(y / ink.PAGE_H)));
 
 let liveQueued = false;
 function requestLive() {
@@ -1114,6 +1520,12 @@ function requestLive() {
 
 function drawLive() {
   const ctx = ctxFor(cLive);
+  if (S.geo.gap) {
+    ctx.clearRect(0, win.y0, PW(), win.y1 - win.y0);
+    const p = act && act.page != null ? act.page : S.selection && S.selection.size ? pageOfY(ink.unionBox([...S.selection]).y) : 0;
+    ctx.translate(0, offFor(p));
+    if (act) act.box = null;
+  }
   // While writing, only the area around the stroke is redrawn each frame (much less work on tablets).
   if (act && act.type === 'draw' && !S.selection) {
     if (act.box) ctx.clearRect(act.box.x - 2, act.box.y - 2, act.box.w + 4, act.box.h + 4);
@@ -1124,7 +1536,7 @@ function drawLive() {
     }
     return;
   }
-  ctx.clearRect(0, 0, PW(), PH());
+  if (!S.geo.gap) ctx.clearRect(0, win.y0, PW(), win.y1 - win.y0);
   const accent = getComputedStyle(document.documentElement).getPropertyValue('--highlight').trim() || '#DD7A0C';
   if (act && act.type === 'draw' && act.pts.length >= 3) {
     ink.drawStroke(ctx, { t: act.tool, c: act.colour, w: act.size, pr: act.pr ? 1 : 0, p: act.pts }, { dark: dk() });
@@ -1186,11 +1598,12 @@ function commit(next, before = S.strokes) {
   S.redo = [];
   S.strokes = next;
   const added = next.length === before.length + 1 && next[next.length - 1];
-  if (added && added.t !== 'hl' && next.slice(0, -1).every((s, i) => s === before[i])) {
+  if (added && added.t !== 'hl' && !S.geo.gap && next.slice(0, -1).every((s, i) => s === before[i])) {
     ink.drawStroke(ctxFor(cInk), added, { dark: dk() }); // just add it; no need to redraw the page
   } else renderInk();
   updateUndo();
   scheduleSave();
+  checkGrowth();
 }
 function updateUndo() {
   $('#undo').disabled = !S.undo.length;
@@ -1218,6 +1631,7 @@ function afterHistory() {
   renderOptions();
   updateUndo();
   scheduleSave();
+  checkGrowth();
 }
 $('#undo').addEventListener('click', undo);
 $('#redo').addEventListener('click', redo);
@@ -1280,10 +1694,11 @@ function openTextEditor(item, x, y) {
     const right = PW() - (noteOf() ? 24 : 32);
     x = Math.max(8, Math.min(x, right - 120));
     if (!noteOf()) {
-      // Sit the first line on the rule under where you tapped.
+      // Sit the first line on the rule under where you tapped (rules start again on each page).
       const gap = ink.SPACING[spacing()] || ink.SPACING.narrow;
-      const row = Math.floor((y - ink.TOP) / gap);
-      y = ink.TOP + (row + 1) * gap - l / 2 - 0.35 * s;
+      const top = pageOfY(y) * ink.PAGE_H;
+      const row = Math.max(-1, Math.floor((y - top - ink.TOP) / gap));
+      y = top + ink.TOP + (row + 1) * gap - l / 2 - 0.35 * s;
     } else y -= l / 2;
     e = { item: null, x, y, w: right - x, s, l, c: textColour(), f: settings.font };
   }
@@ -1308,7 +1723,7 @@ function openTextEditor(item, x, y) {
 function styleEditor() {
   const e = editing, k = S.scale;
   Object.assign(e.ta.style, {
-    left: e.x * k + 'px', top: e.y * k + 'px', width: e.w * k + 'px',
+    left: e.x * k + 'px', top: S.geo.toDisp(e.y) * k + 'px', width: e.w * k + 'px',
     fontSize: e.s * k + 'px', lineHeight: e.l * k + 'px', fontFamily: fonts.cssFamily(e.f),
     color: ink.displayColour(e.c, dk())
   });
@@ -1467,7 +1882,7 @@ function renderOptions() {
         <button type="button" role="radio" aria-checked="${settings.eraser === 'stroke'}" data-eraser="stroke">Whole stroke</button>
         <button type="button" role="radio" aria-checked="${settings.eraser === 'part'}" data-eraser="part">Partial</button>
       </div>
-      <button type="button" class="btn danger" data-clear>Clear page</button>`;
+      <button type="button" class="btn danger" data-clear>Clear note</button>`;
   } else if (S.selection && S.selection.size) {
     o.innerHTML = swatchesHTML(PEN_COLOURS, -1, 'data-recolour') +
       `<button type="button" class="btn danger" data-delsel><span data-icon="trash"></span>Delete</button>
@@ -1511,7 +1926,7 @@ $('#options').addEventListener('click', async e => {
   if (e.target.closest('[data-delsel]')) { deleteSelection(); return; }
   if (e.target.closest('[data-clear]')) {
     if (!S.strokes.length) return;
-    const ok = await dialog({ title: 'Clear this page?', body: '<p>All ink on this page will be removed. You can undo this.</p>', confirm: 'Clear page', danger: true });
+    const ok = await dialog({ title: 'Clear this note?', body: '<p>All ink on this note will be removed. You can undo this.</p>', confirm: 'Clear note', danger: true });
     if (ok) { S.selection = null; commit([]); drawLive(); }
   }
 });
@@ -1526,9 +1941,11 @@ const touches = new Map();
 let pinch = null;
 let lastPen = 0;
 
-function toPage(e) {
-  const r = cLive.getBoundingClientRect();
-  return [(e.clientX - r.left) / S.scale, (e.clientY - r.top) / S.scale];
+// Pointer → note coordinates. In the A4 pages view a stroke stays on the sheet it started on.
+function toPage(e, page = act ? act.page : null) {
+  const r = pageEl.getBoundingClientRect();
+  const yd = (e.clientY - r.top) / S.scale;
+  return [(e.clientX - r.left) / S.scale, S.geo.toNote(yd, page), S.geo.pageAt(yd)];
 }
 
 scroller.addEventListener('pointerdown', e => {
@@ -1540,7 +1957,7 @@ scroller.addEventListener('pointerdown', e => {
     if (touches.size === 2) startPinch();
     return;
   }
-  if (e.target !== cLive || !S.page || S.page.unreadable) return;
+  if (!pageEl.contains(e.target) || !S.page || S.page.unreadable) return;
   if (e.pointerType === 'mouse' && e.button !== 0) return;
   if (e.pointerType === 'mouse' && !settings.mouseDraws && settings.tool !== 'tx') return;
   if (act) return;
@@ -1553,32 +1970,33 @@ scroller.addEventListener('pointerdown', e => {
   closeMenu();
   touches.clear();
   pinch = null;
-  try { cLive.setPointerCapture(e.pointerId); } catch { /* ignore */ }
+  try { scroller.setPointerCapture(e.pointerId); } catch { /* ignore */ }
   if (e.pointerType === 'pen') lastPen = performance.now();
 
   // Eraser end of a pen, or the side button of an S Pen / Surface pen, erases.
   const penEraser = e.pointerType === 'pen' && (e.button === 5 || (e.buttons & 32) || e.button === 2 || (e.buttons & 2));
   const tool = penEraser ? 'er' : settings.tool;
-  const [x, y] = toPage(e);
+  const [x, y, page] = toPage(e, null);
+  if (!loaded(ownerOf({ t: 'text', y }))) { toast('This page is still loading.'); return; }
   const pressure = e.pointerType === 'pen' ? (e.pressure || 0.5) : 0.5;
   smoothPr = pressure;
 
   if (tool === 'tx') {
-    act = { type: 'text', id: e.pointerId, sx: x, sy: y, dx: 0, dy: 0, moved: false, hit: ink.hitText(S.strokes, x, y) };
+    act = { type: 'text', id: e.pointerId, sx: x, sy: y, dx: 0, dy: 0, moved: false, hit: ink.hitText(S.strokes, x, y), page };
     return;
   }
   if (tool === 'pen' || tool === 'hl') {
-    act = { type: 'draw', id: e.pointerId, tool, colour: currentColour(tool), size: currentSize(tool), pr: e.pointerType === 'pen', pts: [x, y, pressure] };
+    act = { type: 'draw', id: e.pointerId, tool, colour: currentColour(tool), size: currentSize(tool), pr: e.pointerType === 'pen', pts: [x, y, pressure], page };
     if (S.selection) { S.selection = null; renderOptions(); }
     requestLive();
   } else if (tool === 'er') {
-    act = { type: 'erase', id: e.pointerId, before: S.strokes, r: settings.eraser === 'part' ? 9 : 6, x, y };
+    act = { type: 'erase', id: e.pointerId, before: S.strokes, r: settings.eraser === 'part' ? 9 : 6, x, y, page };
     eraseAt(x, y);
   } else if (tool === 'la') {
     if (S.selection && S.selection.size) {
       const b = ink.unionBox([...S.selection]);
       if (x >= b.x - 8 && x <= b.x + b.w + 8 && y >= b.y - 8 && y <= b.y + b.h + 8) {
-        act = { type: 'move', id: e.pointerId, sx: x, sy: y, dx: 0, dy: 0 };
+        act = { type: 'move', id: e.pointerId, sx: x, sy: y, dx: 0, dy: 0, page };
         renderInk(S.selection);
         requestLive();
         return;
@@ -1586,7 +2004,7 @@ scroller.addEventListener('pointerdown', e => {
       S.selection = null;
       renderOptions();
     }
-    act = { type: 'lasso', id: e.pointerId, poly: [x, y] };
+    act = { type: 'lasso', id: e.pointerId, poly: [x, y], page };
     requestLive();
   }
 });
@@ -1623,29 +2041,25 @@ scroller.addEventListener('pointermove', e => {
   requestLive();
 });
 
-// Writing on the last couple of lines of the last page adds a fresh page after it,
-// so there's always somewhere to carry on.
-let addingPage = false;
-async function maybeAddPage(stroke) {
-  if (addingPage || !S.nb || !S.page || board()) return;
-  // Only on the last page of the notebook, or of the section the page is in.
-  const where = store.structure(S.nb).where, next = S.order[S.index + 1];
-  if (next && where.get(next) === where.get(S.page.id)) return;
+// In the A4 pages view, writing on the last couple of lines of the last page adds a page to the note,
+// so there's always somewhere to carry on. (An endless note always has a blank page at the end.)
+function maybeAddPage(stroke) {
+  const l = layoutNow();
+  if (!l || l.view !== 'pages' || S.geo.pages >= ink.MAX_PAGES) return;
   const gap = ink.SPACING[spacing()] || ink.SPACING.narrow;
-  let lowest = 0;
-  for (let k = 1; k < stroke.p.length; k += 3) lowest = Math.max(lowest, stroke.p[k]);
-  if (lowest < ink.BOTTOM - 2 * gap) return;
-  addingPage = true;
-  try {
-    const r = await store.addPage(S.nb.id, S.page.id);
-    S.nb = r.nb;
-    S.order = store.pageOrder(S.nb);
-    S.index = Math.max(0, S.order.indexOf(S.page.id));
-    pageLabel();
-    toast('New page added after this one. Tap › when you’re ready to carry on.');
-  } catch (e) {
-    console.error(e);
-  } finally { addingPage = false; }
+  const last = S.geo.pages - 1, b = ink.strokeBox(stroke);
+  if (b.y + b.h < last * ink.PAGE_H + ink.BOTTOM - 2 * gap) return;
+  addNotePage().then(() => toast(`Page ${S.note.pages.length} added to this note.`));
+}
+async function addNotePage() {
+  await flushSave();
+  const r = await store.addNotePage(S.nb.id, S.note.id);
+  S.nb = r.nb;
+  adoptNoteId(r.noteId);
+  S.note.pages.push(r.pageId);
+  S.recs.push(await store.loadPage(S.nb, r.pageId));
+  S.saved.push([]);
+  checkGrowth();
 }
 
 function endAction(e) {
@@ -1720,7 +2134,7 @@ function touchEnd(e) {
   if (settings.tool === 'tx' && !pinch && !touches.size && e.type === 'pointerup' && S.page && !S.page.unreadable &&
       Math.hypot(t.x - t.sx, t.y - t.sy) < 10 && performance.now() - t0of(t) < 400) {
     if (editing) finishText();
-    else { const [x, y] = toPage(e); openTextEditor(ink.hitText(S.strokes, x, y), x, y); }
+    else { const [x, y] = toPage(e, null); openTextEditor(ink.hitText(S.strokes, x, y), x, y); }
     return;
   }
   if (pinch && touches.size < 2) {
@@ -1736,8 +2150,8 @@ scroller.addEventListener('click', () => { if (editing && document.activeElement
 document.addEventListener('gesturestart', e => e.preventDefault());
 document.addEventListener('dblclick', e => { if (e.target.closest('#scroller')) e.preventDefault(); });
 // Stops the Apple Pencil from scrolling the page or starting text selection in Safari.
-cLive.addEventListener('touchstart', e => { if ([...e.touches].some(t => t.touchType === 'stylus')) e.preventDefault(); }, { passive: false });
-cLive.addEventListener('touchmove', e => { if ([...e.touches].some(t => t.touchType === 'stylus')) e.preventDefault(); }, { passive: false });
+pageEl.addEventListener('touchstart', e => { if ([...e.touches].some(t => t.touchType === 'stylus')) e.preventDefault(); }, { passive: false });
+pageEl.addEventListener('touchmove', e => { if ([...e.touches].some(t => t.touchType === 'stylus')) e.preventDefault(); }, { passive: false });
 
 fonts.onFontsChange(() => {
   if (S.view === 'editor' && S.page) { renderInk(); drawLive(); if (editing) styleEditor(); }
@@ -1760,26 +2174,68 @@ $('#ed-more').addEventListener('click', e => {
   openMenu(e.currentTarget,
     (board()
       ? notePanel(noteOf())
-      : '<div class="label">Line spacing for this notebook</div>' +
+      : (() => {
+          const l = layoutNow(), n = notePages();
+          const lastEmpty = l.view === 'pages' && l.pages > 1 && allLoaded() && !(splitByPage()[l.pages - 1] || []).length;
+          return '<div class="label">This note</div>' +
+            radioItem('Endless', l.view === 'endless', 'data-a="view" data-v="endless"') +
+            radioItem('A4 pages', l.view === 'pages', 'data-a="view" data-v="pages"') +
+            toggleItem('Margin line', l.margin, 'data-a="margin"') +
+            (l.view === 'pages' ? item('addpage', 'Add a page', `Page ${S.geo.pages + 1} of this note`, 'data-a="pgadd"') : '') +
+            (lastEmpty ? item('trash', 'Remove last page', `Page ${S.geo.pages} is empty`, 'data-a="pgdel"') : '') +
+            `<div class="hint">${esc(pagesText(n))} when printed or exported</div>`;
+        })() +
+        '<div class="sep"></div><div class="label">Line spacing for this notebook</div>' +
         radioItem('Narrow · 7 mm', sp === 'narrow', 'data-a="sp" data-v="narrow"') +
         radioItem('Wide · 8.7 mm', sp === 'wide', 'data-a="sp" data-v="wide"')) +
     '<div class="sep"></div>' +
     toggleItem('Draw with mouse', settings.mouseDraws, 'data-a="mouse"') +
     item('fit', 'Fit page to width', '', 'data-a="fit"') +
     '<div class="sep"></div>' +
-    item('trash', board() ? 'Delete this post-it' : 'Delete this page', '', 'data-a="delpage"', 'danger'),
+    item('trash', board() ? 'Delete this post-it' : 'Delete this note', '', 'data-a="delpage"', 'danger'),
     m => {
       if (board()) colour.wirePanel(m, noteOf(), (hex, final) => {
         if (!S.page) return;
         S.page.note = hex;
         renderPaper();
         renderInk();
-        if (final) { settings.noteColour = hex; saveSettings(); scheduleSave(); }
+        if (final) { settings.noteColour = hex; saveSettings(); S.page.restyled = true; scheduleSave(); }
       }, ink.NOTE_COLOURS);
       m.onclick = async ev => {
         const a = ev.target.closest('[data-a]');
         if (!a) return;
         const what = a.dataset.a;
+        if (what === 'view' || what === 'margin' || what === 'pgadd' || what === 'pgdel') {
+          closeMenu();
+          await flushSave();
+          if (what === 'pgadd') {
+            await addNotePage();
+            pageLabel();
+            scroller.scrollTo({ top: pageEl.offsetTop + S.geo.top(S.geo.pages - 1) * S.scale - 16, behavior: 'smooth' });
+            return;
+          }
+          if (what === 'pgdel') {
+            const last = S.note.pages.length - 1;
+            if (last < 1 || (splitByPage()[last] || []).length) return;
+            S.nb = await store.removeNotePage(S.nb.id, S.note.id, S.note.pages[last]);
+            S.note.pages.pop(); S.recs.pop(); S.saved.pop();
+          } else {
+            const l = layoutNow();
+            if (what === 'view' && a.dataset.v === l.view) return;
+            const patch = what === 'view' ? { view: a.dataset.v } : { margin: !l.margin };
+            const r = await store.setNote(S.nb.id, S.note.id, patch);
+            S.nb = r.nb;
+            adoptNoteId(r.noteId);
+            Object.assign(S.note, patch);
+            // The margin line is drawn in each page file too.
+            if (what === 'margin') { for (const rec of S.recs) if (rec) rec.restyled = true; scheduleSave(); }
+          }
+          const keep = scroller.scrollTop / Math.max(1, scroller.scrollHeight);
+          layout();
+          scroller.scrollTop = keep * scroller.scrollHeight;
+          pageLabel();
+          return;
+        }
         if (what === 'sp') {
           S.nb = await store.setLineSpacing(S.nb.id, a.dataset.v);
           m.querySelectorAll('[data-a="sp"]').forEach(b => b.setAttribute('aria-checked', String(b === a)));
@@ -1797,13 +2253,14 @@ $('#ed-more').addEventListener('click', e => {
         } else if (what === 'delpage') {
           closeMenu();
           const ok = board()
-            ? await dialog({ title: 'Delete this post-it?', body: '<p>Its file moves to your Google Drive bin.</p>', confirm: 'Delete', danger: true })
-            : await dialog({ title: 'Delete this page?', body: '<p>The page file moves to your Google Drive bin.</p>', confirm: 'Delete page', danger: true });
+            ? await dialog({ title: 'Delete this post-it?', body: `<p>Its file moves to your ${binName()}.</p>`, confirm: 'Delete', danger: true })
+            : await dialog({ title: `Delete “${esc(S.note.title)}”?`, body: `<p>The note (${esc(pagesText(notePages()))}) moves to your ${binName()}.</p>`, confirm: 'Delete note', danger: true });
           if (!ok) return;
           clearTimeout(saveTimer);
           saveTimer = null;
-          const id = S.page.id;
+          const id = S.note.id;
           S.page = null;
+          S.note = null;
           S.nb = await store.deletePage(S.nb.id, id);
           S.order = store.pageOrder(S.nb);
           if (board()) return showPages();
@@ -1822,7 +2279,7 @@ $('#ed-more').addEventListener('click', e => {
 
 function fileBase() {
   const nb = (S.nb && S.nb.name) || 'Notes';
-  const pg = S.page && S.page.name ? S.page.name.replace(/\.svg$/i, '') : `Page ${S.index + 1}`;
+  const pg = S.note ? S.note.title : `Note ${S.index + 1}`;
   return `${nb} - ${pg}`.replace(/[\\/:*?"<>|]/g, '-');
 }
 
@@ -1865,10 +2322,22 @@ async function deliverPDF(blob, name) {
   download(blob, name);
 }
 
+// A note's pages for a PDF: each page file as an A4 page. (Writing that runs over a page's bottom
+// edge is cut off there, as on paper.)
+// Writing that runs over onto the next page shows on both, cut at the page edge.
+function notePDF(recs, margin) {
+  return recs.map((rec, p) => {
+    const over = p ? (recs[p - 1].strokes || []).filter(st => { const b = ink.strokeBox(st); return b.y + b.h > ink.PAGE_H; }).map(st => ink.translated(st, 0, -ink.PAGE_H)) : [];
+    return { strokes: [...over, ...(rec.strokes || [])], spacing: spacing(), margin };
+  });
+}
+
 async function exportPagePDF() {
   await flushSave();
-  await prepareFonts([S.strokes], true);
-  const blob = ink.buildPDF([{ strokes: S.strokes, spacing: spacing(), note: noteOf() }], settings.lines);
+  try { await loadAll(); await flushSave(); } catch (e) { toast(errorText(e)); return; }
+  const pages = board() ? [{ strokes: S.strokes, spacing: spacing(), note: noteOf() }] : notePDF(S.recs, S.note.margin);
+  await prepareFonts(pages.map(p => p.strokes), true);
+  const blob = ink.buildPDF(pages, settings.lines);
   await deliverPDF(blob, fileBase() + '.pdf');
 }
 
@@ -1878,9 +2347,15 @@ async function exportNotebookPDF() {
   const pages = [];
   try {
     for (const id of S.order) {
-      const rec = id === S.page.id ? { strokes: S.strokes, note: S.page.note } : await store.loadPage(S.nb, id);
-      if (rec.missing) throw new Error('Some pages aren’t on this device yet. Connect to the internet and try again.');
-      pages.push({ strokes: rec.strokes || [], spacing: spacing(), note: board() ? rec.note || ink.NOTE_COLOURS[0][1] : null });
+      const info = store.noteInfo(S.nb, id);
+      const recs = [];
+      for (const pid of info.pages) {
+        const rec = await store.loadPage(S.nb, pid);
+        if (rec.missing) throw new Error('Some notes aren’t on this device yet. Connect to the internet and try again.');
+        recs.push(rec);
+      }
+      if (board()) pages.push({ strokes: recs[0].strokes || [], spacing: spacing(), note: recs[0].note || ink.NOTE_COLOURS[0][1] });
+      else pages.push(...notePDF(recs, info.margin));
     }
   } catch (e) { toast(errorText(e)); return; }
   await prepareFonts(pages.map(p => p.strokes), true);
@@ -1891,8 +2366,9 @@ async function exportNotebookPDF() {
 
 async function shareImage() {
   await flushSave();
+  try { await loadAll(); } catch (e) { toast(errorText(e)); return; }
   await prepareFonts([S.strokes], false);
-  const blob = await ink.renderPNG(S.strokes, spacing(), settings.lines, 2, noteOf());
+  const blob = await ink.renderPNG(S.strokes, spacing(), settings.lines, 2, noteOf(), board() ? null : { view: 'pages', margin: S.note.margin, pages: notePages(), fixed: true });
   const name = fileBase() + '.png';
   const file = new File([blob], name, { type: 'image/png' });
   if (isTouchDevice() && navigator.canShare && navigator.canShare({ files: [file] })) {
@@ -1914,9 +2390,9 @@ $('#share').addEventListener('click', e => {
       ? item('image', 'Share as image', isTouchDevice() ? 'PNG of this post-it, via the share sheet' : 'PNG of this post-it, copied to the clipboard', 'data-a="img"') +
         item('file', 'Export post-it as PDF', '', 'data-a="pdf"') +
         item('book', 'Export all post-its as PDF', `${S.order.length} post-it${S.order.length === 1 ? '' : 's'}`, 'data-a="pdfall"')
-      : item('file', 'Export page as PDF', `${(S.page && S.page.name || '').replace(/\.svg$/i, '')} · A4`, 'data-a="pdf"') +
-        item('book', 'Export notebook as PDF', `All ${S.order.length} page${S.order.length === 1 ? '' : 's'} of ${S.nb.name}`, 'data-a="pdfall"') +
-        item('image', 'Share as image', isTouchDevice() ? 'PNG of this page, via the share sheet' : 'PNG of this page, copied to the clipboard', 'data-a="img"') +
+      : item('file', 'Export note as PDF', `${S.note.title} · ${pagesText(notePages())}, A4`, 'data-a="pdf"') +
+        item('book', 'Export notebook as PDF', `All ${S.order.length} note${S.order.length === 1 ? '' : 's'} of ${S.nb.name}`, 'data-a="pdfall"') +
+        item('image', 'Share as image', isTouchDevice() ? 'PNG of this note, via the share sheet' : 'PNG of this note, copied to the clipboard', 'data-a="img"') +
         '<div class="sep"></div>' +
         toggleItem('Include ruled lines', settings.lines, 'data-a="lines"')),
     m => {
@@ -1939,9 +2415,22 @@ $('#share').addEventListener('click', e => {
 
 /* ---------- connect screen ---------- */
 
-function showConnect() { show('connect'); }
+// Choose where notes go: each service this Worker is set up for.
+function showConnect() {
+  const ps = INFO.providers || { google: { available: true } };
+  const avail = Object.keys(PROVIDER_NAME).filter(p => ps[p] && ps[p].available);
+  const one = avail.length === 1;
+  $('#connect h1').textContent = one ? `Connect ${storeName(avail[0])}` : 'Where should Klad keep your notes?';
+  $('#connect-why').textContent = one
+    ? `Klad saves each notebook as a folder in your ${storeName(avail[0])}, with one file per page. It can only see the files it creates.`
+    : 'Klad saves each notebook as a folder, with one file per page. It can only see the files it creates. You can copy everything to the other one later.';
+  $('#connect .connect-buttons').innerHTML = avail.map((p, i) => `<button type="button" class="btn${i ? '' : ' primary'}" data-connect="${p}">${esc(storeName(p))}</button>`).join('') +
+    (avail.includes('onedrive') ? '<p class="hint">OneDrive: personal Microsoft accounts and work or school ones. Notes go in OneDrive › Apps › Klad.</p>' : '');
+  show('connect');
+}
 $('#connect').addEventListener('click', e => {
-  if (e.target.closest('[data-connect]')) location.href = '/auth/google/start';
+  const b = e.target.closest('[data-connect]');
+  if (b) location.href = `/auth/${b.dataset.connect}/start`;
 });
 
 /* ---------- start ---------- */
@@ -1955,7 +2444,7 @@ function handleFatal(e) {
 // The person signed in through Access: their own offline storage, and don't reopen another
 // person's notebook.
 function useAccount(user) {
-  store.setAccount(user);
+  store.setAccount(user, INFO.provider);
   if (user && settings.user !== user) {
     settings.user = user;
     settings.lastNb = null;
@@ -1984,7 +2473,8 @@ async function boot() {
     try { localStorage.setItem('klad-info', JSON.stringify(st)); } catch { /* ignore */ }
     renderStatus('saved');
     if (!st.connected) return showConnect();
-    if (connectedNow) toast('Google Drive connected.');
+    if (connectedNow && connectedNow === st.provider) toast(`${storeName()} connected.`);
+    else if (connectedNow && st.providers && st.providers[connectedNow] && st.providers[connectedNow].connected) setTimeout(() => startCopy(connectedNow), 300);
   } catch (e) {
     try { INFO = { ...INFO, ...JSON.parse(localStorage.getItem('klad-info') || '{}') }; } catch { /* ignore */ }
     useAccount(INFO.user); // offline: whoever used Klad here last

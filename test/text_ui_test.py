@@ -6,7 +6,7 @@ exec(open('test/conflict_test.py').read().split('with sync_playwright')[0])
 
 def tap(cdp, A, x, y): pen(cdp, A, [(x, y)])
 def page_xy(A, x, y):
-    bx = A.locator('#c-live').bounding_box(); s = bx['width'] / 794
+    bx = A.locator('#page').bounding_box(); s = bx['width'] / 794
     return bx['x'] + x * s, bx['y'] + y * s
 
 with sync_playwright() as p:
@@ -73,7 +73,7 @@ with sync_playwright() as p:
     A.screenshot(path='/tmp/text-page.png')
 
     d = files()
-    page = [f for f in d if f['name'] == 'Page 1.svg'][0]
+    page = [f for f in d if f['name'] == 'Note 1 · 1.svg'][0]
     data = json.loads(page['content'].split('<![CDATA[')[1].split(']]>')[0])
     texts = [s for s in data['strokes'] if s['t'] == 'text']
     print('in Drive:', [(t['f'], t['s'], t['c'], t['text'][:28], round(t['y'])) for t in texts])

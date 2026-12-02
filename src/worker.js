@@ -1,15 +1,19 @@
 // Klad — Cloudflare Worker
-// Serves the app and a small API that stores notebooks in Google Drive.
+// Serves the app and a small API that stores notebooks in Google Drive or OneDrive.
 // Every /api and /auth request must carry a valid Cloudflare Access token. Each person (by the email
-// on their Access login) connects their own Google Drive; their sign-in is kept in their own
-// Durable Object (UserVault, below), so people never see each other's notes.
+// on their Access login) connects their own Google Drive or OneDrive (or both, to copy notes across);
+// their sign-ins are kept in their own Durable Object (UserVault, below), so people never see each
+// other's notes.
 
 import { DurableObject } from 'cloudflare:workers';
 // The version number lives in package.json (see VERSIONING.md).
 import pkg from '../package.json' with { type: 'json' };
 
 const MANIFEST = '_notebook.json';
-const LABEL = { google: 'Google Drive' };
+const LABEL = { google: 'Google Drive', onedrive: 'OneDrive' };
+const PROVIDERS = ['google', 'onedrive'];
+const isProvider = p => PROVIDERS.includes(p);
+const otherOf = p => (p === 'google' ? 'onedrive' : 'google');
 
 export default {
   async fetch(request, env, ctx) {
@@ -27,15 +31,15 @@ export default {
     }
 
     try {
-      const m = path.match(/^\/auth\/google\/(start|callback|disconnect)$/);
+      const m = path.match(/^\/auth\/(google|onedrive)\/(start|callback|disconnect)$/);
       if (m) {
-        const p = 'google', action = m[1];
-        if (!configured(env, p)) throw new HttpError(400, 'Google Drive isn\'t set up on this Worker');
+        const p = m[1], action = m[2];
+        if (!configured(env, p)) throw new HttpError(400, `${LABEL[p]} isn't set up on this Worker`);
         // `return await`, so any error is caught below and reported, not left to Cloudflare's error page.
         if (action === 'start') return await startAuth(p, url, env);
         if (action === 'callback') return await finishAuth(p, request, url, env, identity.user);
         if (action === 'disconnect' && request.method === 'POST') {
-          await vault(env, identity.user).signOut();
+          await vault(env, identity.user).signOut(p);
           forget(identity.user);
           return json({ ok: true });
         }
@@ -114,11 +118,26 @@ function b64urlBytes(s) {
 function b64urlText(s) { return new TextDecoder().decode(b64urlBytes(s)); }
 
 
-/* ---------------- Google sign-in (one-time, stored refresh token) ---------------- */
+/* ---------------- Google and Microsoft sign-in (one-time, stored refresh token) ---------------- */
 
-function configured(env) { return !!(env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET); }
+function configured(env, p = 'google') {
+  if (p === 'onedrive') return !!(env.MS_CLIENT_ID && env.MS_CLIENT_SECRET);
+  return !!(env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET);
+}
 
 function oauth(p, env) {
+  if (p === 'onedrive') {
+    // "common": personal Microsoft accounts and work or school ones. Files.ReadWrite.AppFolder only
+    // reaches Klad's own folder in OneDrive (Apps › Klad).
+    const tenant = env.MS_TENANT || 'common';
+    return {
+      authUrl: `https://login.microsoftonline.com/${tenant}/oauth2/v2.0/authorize`,
+      tokenUrl: `https://login.microsoftonline.com/${tenant}/oauth2/v2.0/token`,
+      clientId: env.MS_CLIENT_ID, secret: env.MS_CLIENT_SECRET,
+      scope: 'Files.ReadWrite.AppFolder offline_access',
+      extra: { prompt: 'select_account', response_mode: 'query' }
+    };
+  }
   return {
     authUrl: 'https://accounts.google.com/o/oauth2/v2/auth',
     tokenUrl: 'https://oauth2.googleapis.com/token',
@@ -157,13 +176,13 @@ async function finishAuth(p, request, url, env, user) {
   const res = await fetch(o.tokenUrl, {
     method: 'POST',
     headers: { 'content-type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({ code, client_id: o.clientId, client_secret: o.secret, redirect_uri: redirectUri(p, url, env), grant_type: 'authorization_code' })
+    body: new URLSearchParams({ code, client_id: o.clientId, client_secret: o.secret, redirect_uri: redirectUri(p, url, env), grant_type: 'authorization_code', ...(p === 'onedrive' ? { scope: o.scope } : {}) })
   });
   const tok = await res.json();
   if (!res.ok || !tok.refresh_token) {
     return new Response(`${LABEL[p]} sign-in failed: ` + (tok.error_description || tok.error || 'no refresh token returned'), { status: 400 });
   }
-  await vault(env, user).signIn(tok.refresh_token, tok.access_token, tok.expires_in);
+  await vault(env, user).signIn(p, tok.refresh_token, tok.access_token, tok.expires_in);
   forget(user);
   return new Response(null, {
     status: 302,
@@ -171,88 +190,125 @@ async function finishAuth(p, request, url, env, user) {
   });
 }
 
-/* ---------------- Each person's sign-in: a Durable Object ----------------
-   One UserVault per person, named after their Access identity. It keeps their Google refresh token
-   and their Notes folder id, and hands out short-lived access tokens, refreshing them with Google
-   at most once at a time. The Worker remembers each access token in memory while it's valid, so
-   the vault is only asked about once an hour per person (or when a fresh Worker starts). */
+/* ---------------- Each person's sign-ins: a Durable Object ----------------
+   One UserVault per person, named after their Access identity. For each service they've connected
+   (Google Drive, OneDrive) it keeps the refresh token and their notes folder id, and hands out
+   short-lived access tokens, refreshing them at most once at a time. It also remembers which service
+   their notes live in ("active"). The Worker remembers each access token in memory while it's valid,
+   so the vault is only asked about once an hour per person (or when a fresh Worker starts). */
+
+// Google's keys keep the names they had before OneDrive was added.
+const KEY = (p, k) => (p === 'google' ? k : `${k}:${p}`);
 
 export class UserVault extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
-    this.access = null;    // { token, exp }
-    this.refreshing = null;
+    this.access = {};      // provider -> { token, exp }
+    this.refreshing = {};  // provider -> promise
   }
 
   // (Not named connect/fetch: those names belong to Cloudflare's own Durable Object stub.)
-  async signIn(refresh, accessToken, expiresIn) {
-    await this.ctx.storage.put({ refresh, connectedAt: Date.now() });
-    await this.ctx.storage.delete('root');
-    this.access = accessToken ? { token: accessToken, exp: Date.now() + (Number(expiresIn || 3600) - 120) * 1000 } : null;
+  async signIn(p, refresh, accessToken, expiresIn) {
+    await this.ctx.storage.put({ [KEY(p, 'refresh')]: refresh, [KEY(p, 'connectedAt')]: Date.now() });
+    await this.ctx.storage.delete(KEY(p, 'root'));
+    this.access[p] = accessToken ? { token: accessToken, exp: Date.now() + (Number(expiresIn || 3600) - 120) * 1000 } : null;
+    // The first service connected is where notes go; connecting the other (to copy across) doesn't switch.
+    const st = await this.status();
+    await this.ctx.storage.put('active', st[st.active] ? st.active : p);
   }
 
-  async signOut() {
-    await this.ctx.storage.deleteAll();
-    this.access = null;
+  // Disconnects one service (or everything, with none given).
+  async signOut(p) {
+    if (!p) { await this.ctx.storage.deleteAll(); this.access = {}; return; }
+    for (const k of ['refresh', 'connectedAt', 'root']) await this.ctx.storage.delete(KEY(p, k));
+    this.access[p] = null;
+    const st = await this.status();
+    if (st.active === p && st[otherOf(p)]) await this.ctx.storage.put('active', otherOf(p));
   }
 
-  async connected() { return !!(await this.ctx.storage.get('refresh')); }
+  // { google, onedrive: connected?, active: where notes live }
+  async status() {
+    const google = !!(await this.ctx.storage.get(KEY('google', 'refresh')));
+    const onedrive = !!(await this.ctx.storage.get(KEY('onedrive', 'refresh')));
+    const stored = await this.ctx.storage.get('active');
+    const active = isProvider(stored) ? stored : onedrive && !google ? 'onedrive' : 'google';
+    return { google, onedrive, active };
+  }
+  async connected() { const st = await this.status(); return st[st.active]; }
+  async setActive(p) {
+    if (!isProvider(p)) throw new Error('unknown service');
+    if (!(await this.status())[p]) throw new Error('not connected');
+    await this.ctx.storage.put('active', p);
+  }
 
-  // { token, exp } or { error: 'not_connected' }. force: the last token was refused by Google.
-  async token(force = false) {
-    if (!force && this.access && this.access.exp > Date.now()) return this.access;
-    if (this.refreshing) return this.refreshing;
-    this.refreshing = (async () => {
-      const refresh = await this.ctx.storage.get('refresh');
+  // { token, exp } or { error: 'not_connected' }. force: the last token was refused.
+  async token(p = 'google', force = false) {
+    const a = this.access[p];
+    if (!force && a && a.exp > Date.now()) return a;
+    if (this.refreshing[p]) return this.refreshing[p];
+    this.refreshing[p] = (async () => {
+      const refresh = await this.ctx.storage.get(KEY(p, 'refresh'));
       if (!refresh) return { error: 'not_connected' };
-      const o = oauth('google', this.env);
+      const o = oauth(p, this.env);
       const res = await fetch(o.tokenUrl, {
         method: 'POST',
         headers: { 'content-type': 'application/x-www-form-urlencoded' },
-        body: new URLSearchParams({ client_id: o.clientId, client_secret: o.secret, refresh_token: refresh, grant_type: 'refresh_token' })
+        body: new URLSearchParams({ client_id: o.clientId, client_secret: o.secret, refresh_token: refresh, grant_type: 'refresh_token', ...(p === 'onedrive' ? { scope: o.scope } : {}) })
       });
       const tok = await res.json().catch(() => ({}));
       if (!res.ok) {
-        // Google cancelled the sign-in (revoked, password change, or 6 months unused): connect again.
-        if (tok.error === 'invalid_grant') { await this.ctx.storage.delete('refresh'); this.access = null; }
+        // The sign-in was cancelled (revoked, password change, or long unused): connect again.
+        if (tok.error === 'invalid_grant') { await this.ctx.storage.delete(KEY(p, 'refresh')); this.access[p] = null; }
         return { error: 'not_connected' };
       }
-      this.access = { token: tok.access_token, exp: Date.now() + (Number(tok.expires_in || 3600) - 120) * 1000 };
-      return this.access;
-    })().finally(() => { this.refreshing = null; });
-    return this.refreshing;
+      // Microsoft hands out a new refresh token each time; keep the newest.
+      if (tok.refresh_token && tok.refresh_token !== refresh) await this.ctx.storage.put(KEY(p, 'refresh'), tok.refresh_token);
+      this.access[p] = { token: tok.access_token, exp: Date.now() + (Number(tok.expires_in || 3600) - 120) * 1000 };
+      return this.access[p];
+    })().finally(() => { this.refreshing[p] = null; });
+    return this.refreshing[p];
   }
 
-  async getRoot() { return (await this.ctx.storage.get('root')) || null; }
-  async setRoot(id) { await this.ctx.storage.put('root', id); }
+  async getRoot(p = 'google') { return (await this.ctx.storage.get(KEY(p, 'root'))) || null; }
+  async setRoot(p, id) { await this.ctx.storage.put(KEY(p, 'root'), id); }
 }
 
 const vault = (env, user) => env.VAULT.get(env.VAULT.idFromName(user));
 
-// Per person, while this Worker instance lives.
-const memTokens = new Map(); // user -> { token, exp }
-const memRoots = new Map();  // user -> Notes folder id
-function forget(user) { memTokens.delete(user); memRoots.delete(user); }
+// Per person (and service), while this Worker instance lives.
+const memTokens = new Map(); // user|provider -> { token, exp }
+const memRoots = new Map();  // user|provider -> notes folder id
+const memActive = new Map(); // user -> service their notes are in
+function forget(user) {
+  for (const p of PROVIDERS) { memTokens.delete(user + '|' + p); memRoots.delete(user + '|' + p); }
+  memActive.delete(user);
+}
 
-async function isConnected(env, user) { return configured(env) && vault(env, user).connected(); }
+async function activeProvider(env, user) {
+  if (memActive.has(user)) return memActive.get(user);
+  const st = await vault(env, user).status();
+  memActive.set(user, st.active);
+  return st.active;
+}
 
-async function accessToken(env, user, force = false) {
-  const mem = memTokens.get(user);
+async function accessToken(env, user, p, force = false) {
+  const k = user + '|' + p;
+  const mem = memTokens.get(k);
   if (!force && mem && mem.exp > Date.now()) return mem.token;
-  const t = await vault(env, user).token(force);
+  const t = await vault(env, user).token(p, force);
   if (t.error) {
-    memTokens.delete(user);
-    throw new HttpError(401, `${LABEL.google} isn’t connected`, { code: 'not_connected', provider: 'google' });
+    memTokens.delete(k);
+    throw new HttpError(401, `${LABEL[p]} isn’t connected`, { code: 'not_connected', provider: p });
   }
-  memTokens.set(user, t);
+  memTokens.set(k, t);
   return t.token;
 }
 
-async function authedFetch(env, user, url, opts = {}) {
+async function authedFetch(env, user, p, url, opts = {}) {
   const go = token => fetch(url, { ...opts, headers: { authorization: `Bearer ${token}`, ...(opts.headers || {}) } });
-  let res = await go(await accessToken(env, user));
-  // A token Google no longer accepts: get a fresh one and try once more (safe: the body is a string).
-  if (res.status === 401 && (opts.body == null || typeof opts.body === 'string')) res = await go(await accessToken(env, user, true));
+  let res = await go(await accessToken(env, user, p));
+  // A token no longer accepted: get a fresh one and try once more (safe: the body is a string or none).
+  if (res.status === 401 && (opts.body == null || typeof opts.body === 'string')) res = await go(await accessToken(env, user, p, true));
   return res;
 }
 
@@ -276,7 +332,7 @@ class GoogleDrive {
   constructor(env, user) { this.env = env; this.user = user; this.p = 'google'; }
 
   async req(path, opts = {}, base = GDRIVE) {
-    const res = await authedFetch(this.env, this.user, base + path, opts);
+    const res = await authedFetch(this.env, this.user, 'google', base + path, opts);
     if (!res.ok) throw await failed(res, 'Google Drive');
     return res;
   }
@@ -298,7 +354,8 @@ class GoogleDrive {
   // ever gets created, for example by two first requests at once, their notebooks are moved into
   // the oldest and the empty copies go to the bin.
   async root() {
-    if (memRoots.has(this.user)) return memRoots.get(this.user);
+    const mk = this.user + '|google';
+    if (memRoots.has(mk)) return memRoots.get(mk);
     const env = this.env;
     const name = env.ROOT_FOLDER_NAME || 'Notes';
     const found = (await this.list(`name = ${gq(name)} and mimeType = '${GFOLDER}' and 'root' in parents and trashed = false`, 'id,createdTime'))
@@ -309,16 +366,16 @@ class GoogleDrive {
       if (found.length > 1) await this.mergeRoots(id, found.slice(1).map(f => f.id));
     } else {
       // Drive search can lag a few seconds behind a newly made folder: check the one we made last.
-      const hint = await vault(env, this.user).getRoot();
+      const hint = await vault(env, this.user).getRoot('google');
       if (hint) {
         try { const m = await this.j(`/files/${hint}?fields=id,trashed`); if (!m.trashed) id = m.id; } catch { /* gone */ }
       }
       if (!id) {
         id = (await this.j('/files?fields=id', this.jsonBody('POST', { name, mimeType: GFOLDER, parents: ['root'] }))).id;
-        await vault(env, this.user).setRoot(id);
+        await vault(env, this.user).setRoot('google', id);
       }
     }
-    memRoots.set(this.user, id);
+    memRoots.set(mk, id);
     return id;
   }
 
@@ -468,19 +525,240 @@ class GoogleDrive {
     return { body: res.body, version: meta.version };
   }
 
-  async putPage(id, body, base) {
+  // name: the note's file name, when its title changed (renamed in the same save).
+  async putPage(id, body, base, name = null) {
     const meta = await this.pageMeta(id);
     // Devices that saved with an older Klad hold plain version numbers: skip the check once for those.
     if (base && !/^\d+$/.test(base) && base !== meta.version) throw new HttpError(409, 'Page changed on another device', { version: meta.version });
-    const f = await this.upload(id, body, 'image/svg+xml');
-    return { version: f.version, name: meta.name, parent: meta.parent };
+    let f = await this.upload(id, body, 'image/svg+xml');
+    if (name && name !== meta.name) {
+      await this.j(`/files/${id}?fields=id`, this.jsonBody('PATCH', { name }));
+      f = { ...f, name };
+    }
+    return { version: f.version, name: f.name || meta.name, parent: meta.parent };
+  }
+}
+
+/* ---------------- OneDrive (Microsoft Graph) ----------------
+   Everything lives in Klad's own app folder (OneDrive › Apps › Klad): each notebook a folder, each
+   section a folder inside it, each page an SVG file, as in Google Drive. OneDrive has no place on a
+   folder for small settings like Drive's appProperties, so the cover colour, kind and page count of
+   each notebook are kept in one small file in the app folder, _klad.json. */
+
+const GRAPH = 'https://graph.microsoft.com/v1.0/me/drive';
+const INDEX = '_klad.json';
+const SEL = 'id,name,folder,file,cTag,eTag,parentReference,createdDateTime,lastModifiedDateTime';
+const odVer = f => f.cTag || f.eTag || '';
+const odPath = name => encodeURIComponent(name).replace(/'/g, '%27');
+
+class OneDrive {
+  constructor(env, user) { this.env = env; this.user = user; this.p = 'onedrive'; }
+
+  async req(path, opts = {}) {
+    const res = await authedFetch(this.env, this.user, 'onedrive', path.startsWith('https://') ? path : GRAPH + path, opts);
+    if (!res.ok && !(opts.redirect === 'manual' && res.status >= 300 && res.status < 400)) throw await failed(res, 'OneDrive');
+    return res;
+  }
+  async j(path, opts) { return (await this.req(path, opts)).json(); }
+  jsonBody(method, body, headers = {}) { return { method, headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) }; }
+
+  async children(id) {
+    const out = [];
+    let next = `/items/${id}/children?$select=${SEL}&$top=999`;
+    while (next) {
+      const r = await this.j(next);
+      out.push(...(r.value || []));
+      next = r['@odata.nextLink'] || null;
+    }
+    return out;
+  }
+
+  // File contents: Graph answers with a redirect to a short-lived download link, which needs no sign-in.
+  async download(id) {
+    const res = await this.req(`/items/${id}/content`, { redirect: 'manual' });
+    if (res.status >= 300 && res.status < 400) {
+      const to = res.headers.get('location');
+      const r = await fetch(to);
+      if (!r.ok) throw await failed(r, 'OneDrive');
+      return r;
+    }
+    return res;
+  }
+
+  async root() {
+    const mk = this.user + '|onedrive';
+    if (memRoots.has(mk)) return memRoots.get(mk);
+    const r = await this.j('/special/approot?$select=id,name');
+    memRoots.set(mk, r.id);
+    return r.id;
+  }
+
+  async item(id) {
+    try { return await this.j(`/items/${id}?$select=${SEL}`); } catch (e) {
+      if (e.status === 404) throw new HttpError(404, 'Not found in OneDrive');
+      throw e;
+    }
+  }
+
+  // The notebooks' settings file: { notebooks: { id: { spine, kind, pages, updated } } }.
+  async readIndex() {
+    const root = await this.root();
+    try {
+      const meta = await this.j(`/items/${root}:/${INDEX}?$select=id,eTag`);
+      const data = await (await this.download(meta.id)).json().catch(() => ({}));
+      return { data: data && data.notebooks ? data : { notebooks: {} }, eTag: meta.eTag };
+    } catch (e) {
+      if (e.status === 404) return { data: { notebooks: {} }, eTag: null };
+      throw e;
+    }
+  }
+  async editIndex(nbId, patch) {
+    const root = await this.root();
+    for (let tries = 0; tries < 3; tries++) {
+      const { data, eTag } = await this.readIndex();
+      if (patch === null) delete data.notebooks[nbId];
+      else data.notebooks[nbId] = { ...(data.notebooks[nbId] || {}), ...patch };
+      const res = await authedFetch(this.env, this.user, 'onedrive', `${GRAPH}/items/${root}:/${INDEX}:/content`, {
+        method: 'PUT', headers: { 'content-type': 'application/json', ...(eTag ? { 'if-match': eTag } : {}) }, body: JSON.stringify(data)
+      });
+      if (res.ok) return;
+      if (res.status !== 412 && res.status !== 409) throw await failed(res, 'OneDrive');
+    }
+  }
+
+  async listNotebooks() {
+    const root = await this.root();
+    const [kids, { data }] = await Promise.all([this.children(root), this.readIndex()]);
+    return kids.filter(f => f.folder).map(f => {
+      const ap = data.notebooks[f.id] || {};
+      return { id: f.id, name: f.name, pages: Number(ap.pages || 0), created: f.createdDateTime || '', updated: ap.updated || f.lastModifiedDateTime, spine: ap.spine || '', ...(ap.kind ? { kind: ap.kind } : {}) };
+    });
+  }
+
+  async createNotebook(name, manifest) {
+    const root = await this.root();
+    const folder = await this.j(`/items/${root}/children`, this.jsonBody('POST', { name, folder: {}, '@microsoft.graph.conflictBehavior': 'rename' }));
+    const mf = await this.writeFile(folder.id, MANIFEST, JSON.stringify(manifest, null, 1), 'application/json');
+    await this.editIndex(folder.id, { pages: (manifest.pages || []).length, updated: new Date().toISOString(), spine: manifest.spine || '', ...(manifest.kind ? { kind: manifest.kind } : {}) });
+    return { id: folder.id, name: folder.name, manifestId: mf.id };
+  }
+
+  async folderMeta(id) {
+    const m = await this.item(id);
+    if (!m.folder) throw new HttpError(404, 'Notebook was deleted');
+    return { id: m.id, name: m.name };
+  }
+
+  async getNotebook(id) {
+    const meta = await this.folderMeta(id);
+    const kids = await this.children(id);
+    const mf = kids.find(f => f.name === MANIFEST);
+    let manifest = { v: 1, lineSpacing: 'narrow', pages: [] };
+    if (mf) { try { manifest = await (await this.download(mf.id)).json(); } catch { /* keep default */ } }
+    const isPage = f => f.file && f.name !== MANIFEST && /\.svg$/i.test(f.name);
+    const sections = kids.filter(f => f.folder).map(f => ({ id: f.id, name: f.name }));
+    const pages = kids.filter(isPage).map(f => ({ id: f.id, name: f.name, version: odVer(f), section: null }));
+    for (const sec of sections) {
+      for (const f of await this.children(sec.id)) if (isPage(f)) pages.push({ id: f.id, name: f.name, version: odVer(f), section: sec.id });
+    }
+    return { id: meta.id, name: meta.name, manifest, manifestId: mf ? mf.id : null, files: pages, sections };
+  }
+
+  async sectionIn(nbId, sid) {
+    const m = await this.item(sid).catch(() => null);
+    if (!m || !m.folder || !m.parentReference || m.parentReference.id !== nbId) throw new HttpError(404, 'Section not found');
+    return m;
+  }
+
+  async createSection(nbId, name) {
+    await this.folderMeta(nbId);
+    const f = await this.j(`/items/${nbId}/children`, this.jsonBody('POST', { name, folder: {}, '@microsoft.graph.conflictBehavior': 'rename' }));
+    return { id: f.id, name: f.name };
+  }
+
+  async movePage(id, nbId, sid) {
+    const meta = await this.pageMeta(id);
+    const target = sid ? (await this.sectionIn(nbId, sid)).id : nbId;
+    if (meta.parent !== target) await this.j(`/items/${id}`, this.jsonBody('PATCH', { parentReference: { id: target } }));
+    return { section: sid || null };
+  }
+
+  async deleteSection(sid, nbId) {
+    if (nbId) {
+      await this.sectionIn(nbId, sid);
+      const kids = await this.children(sid);
+      for (const k of kids.slice(0, 40)) await this.j(`/items/${k.id}`, this.jsonBody('PATCH', { parentReference: { id: nbId } }));
+      if (kids.length > 40) return { more: true };
+    }
+    await this.trash(sid);
+    return { ok: true };
+  }
+
+  async rename(id, { name, spine }) {
+    if (name) await this.j(`/items/${id}`, this.jsonBody('PATCH', { name, '@microsoft.graph.conflictBehavior': 'rename' }));
+    if (spine) await this.editIndex(id, { spine });
+  }
+
+  // To the OneDrive recycle bin.
+  async trash(id) {
+    const res = await authedFetch(this.env, this.user, 'onedrive', `${GRAPH}/items/${id}`, { method: 'DELETE' });
+    if (!res.ok && res.status !== 404) throw await failed(res, 'OneDrive');
+    await this.editIndex(id, null).catch(() => {});
+  }
+
+  async writeFile(parent, name, body, mime) {
+    const f = await this.j(`/items/${parent}:/${odPath(name)}:/content?@microsoft.graph.conflictBehavior=rename`, { method: 'PUT', headers: { 'content-type': mime }, body });
+    return { id: f.id, name: f.name, version: odVer(f) };
+  }
+
+  async putManifest(nbId, manifest, manifestId) {
+    const text = JSON.stringify(manifest, null, 1);
+    let f;
+    if (manifestId) {
+      try { f = await this.j(`/items/${manifestId}/content`, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: text }); } catch (e) { if (e.status !== 404) throw e; }
+    }
+    if (!f) f = await this.j(`/items/${nbId}:/${MANIFEST}:/content`, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: text });
+    await this.editIndex(nbId, { pages: (manifest.pages || []).length, updated: new Date().toISOString() });
+    return f.id;
+  }
+
+  async createPage(nbId, name, body, sid) {
+    const parent = sid ? (await this.sectionIn(nbId, sid)).id : nbId;
+    return { ...(await this.writeFile(parent, name, body, 'image/svg+xml')), section: sid || null };
+  }
+
+  async pageMeta(id) {
+    const m = await this.item(id);
+    if (!m.file) throw new HttpError(404, 'Page was deleted');
+    return { version: odVer(m), name: m.name, parent: m.parentReference && m.parentReference.id };
+  }
+
+  async getPage(id) {
+    const meta = await this.pageMeta(id);
+    const res = await this.download(id);
+    return { body: res.body, version: meta.version };
+  }
+
+  async putPage(id, body, base, name = null) {
+    const meta = await this.pageMeta(id);
+    if (base && base !== meta.version) throw new HttpError(409, 'Page changed on another device', { version: meta.version });
+    const f = await this.j(`/items/${id}/content`, { method: 'PUT', headers: { 'content-type': 'image/svg+xml' }, body });
+    if (name && name !== meta.name) await this.j(`/items/${id}`, this.jsonBody('PATCH', { name }));
+    return { version: odVer(f), name: name || meta.name, parent: meta.parent };
   }
 }
 
 /* ---------------- API ---------------- */
 
+// A note's file name: its title, without characters Windows can't keep, ending .svg.
+function cleanName(n) {
+  let base = String(n).replace(/\.svg$/i, '').replace(/[\\/:*?"<>|\u0000-\u001f]/g, '-').trim().slice(0, 146);
+  return (base || 'Untitled') + '.svg';
+}
+
+// Google Drive ids are letters, digits, - and _; OneDrive's can also have ! and . in them.
 function checkId(id) {
-  if (!/^[A-Za-z0-9_-]{5,200}$/.test(id)) throw new HttpError(400, 'Bad id');
+  if (!/^[A-Za-z0-9_.!-]{5,200}$/.test(id) || /^\.+$/.test(id)) throw new HttpError(400, 'Bad id');
   return id;
 }
 
@@ -512,11 +790,19 @@ async function api(request, url, env, identity) {
   const parts = url.pathname.split('/').filter(Boolean).map(decodeURIComponent);
 
   if (url.pathname === '/api/status') {
+    const any = PROVIDERS.some(p => configured(env, p));
+    const st = any ? await vault(env, identity.user).status() : { google: false, onedrive: false, active: 'google' };
+    // With only one service set up on this Worker, that's where notes go.
+    let active = st.active;
+    if (!configured(env, active) && configured(env, otherOf(active))) active = otherOf(active);
+    memActive.set(identity.user, active);
     return json({
       user: identity.email,
-      connected: await isConnected(env, identity.user),
-      available: configured(env),
-      rootName: env.ROOT_FOLDER_NAME || 'Notes',
+      provider: active,
+      connected: configured(env, active) && st[active],
+      available: configured(env, active),
+      providers: Object.fromEntries(PROVIDERS.map(p => [p, { available: configured(env, p), connected: configured(env, p) && st[p], label: LABEL[p] }])),
+      rootName: active === 'onedrive' ? `Apps › ${env.MS_APP_FOLDER || 'Klad'}` : env.ROOT_FOLDER_NAME || 'Notes',
       // Optional (wrangler.jsonc vars): where Klad's source code is published, shown in About Klad.
       sourceUrl: /^https:\/\/[^\s"<>]+$/.test(env.SOURCE_URL || '') ? env.SOURCE_URL : '',
       // The deployed version, from Cloudflare's version metadata binding (id as listed under Deployments).
@@ -527,7 +813,18 @@ async function api(request, url, env, identity) {
 
   if (url.pathname === '/api/font' && m === 'GET') return googleFont(url.searchParams.get('family') || '');
 
-  const P = new GoogleDrive(env, identity.user);
+  // Where notes live: the service this person chose, or (copying across) the one asked for.
+  if (url.pathname === '/api/storage' && m === 'POST') {
+    const body = await request.json();
+    if (!isProvider(body.active) || !configured(env, body.active)) throw new HttpError(400, 'Unknown storage');
+    try { await vault(env, identity.user).setActive(body.active); } catch { throw new HttpError(401, `${LABEL[body.active]} isn’t connected`, { code: 'not_connected', provider: body.active }); }
+    forget(identity.user);
+    return json({ ok: true, provider: body.active });
+  }
+  const asked = request.headers.get('x-klad-store');
+  const provider = isProvider(asked) ? asked : await activeProvider(env, identity.user);
+  if (!configured(env, provider)) throw new HttpError(400, `${LABEL[provider]} isn't set up on this Worker`);
+  const P = provider === 'onedrive' ? new OneDrive(env, identity.user) : new GoogleDrive(env, identity.user);
 
   // /api/notebooks
   if (parts[1] === 'notebooks' && parts.length === 2) {
@@ -575,7 +872,7 @@ async function api(request, url, env, identity) {
       return json({ manifestId });
     }
     if (sub === 'pages' && m === 'POST') {
-      const name = (url.searchParams.get('name') || 'Page.svg').replace(/[\\/:*?"<>|]/g, '-').slice(0, 150);
+      const name = cleanName(url.searchParams.get('name') || 'Page.svg');
       const svg = await request.arrayBuffer();
       if (svg.byteLength > 20_000_000) throw new HttpError(413, 'Page too large');
       const sid = url.searchParams.get('section');
@@ -614,11 +911,16 @@ async function api(request, url, env, identity) {
     if (m === 'PUT') {
       const svg = await request.arrayBuffer();
       if (svg.byteLength > 20_000_000) throw new HttpError(413, 'Page too large');
-      const r = await P.putPage(id, svg, request.headers.get('x-base-version'));
-      return json({ version: r.version });
+      const nm = url.searchParams.get('name');
+      const r = await P.putPage(id, svg, request.headers.get('x-base-version'), nm ? cleanName(nm) : null);
+      return json({ version: r.version, name: r.name });
     }
     if (m === 'PATCH') {
       const body = await request.json();
+      if (body.name && !body.notebook) { // rename only
+        await P.rename(id, { name: cleanName(body.name) });
+        return json({ ok: true, name: cleanName(body.name) });
+      }
       const sid = body.section ? checkId(body.section) : null;
       return json(await P.movePage(id, checkId(body.notebook || ''), sid));
     }

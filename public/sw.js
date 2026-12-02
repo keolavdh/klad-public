@@ -1,5 +1,5 @@
 // Offline support: keeps the app's own files on the device. Notes themselves live in IndexedDB.
-const VERSION = 'klad-1.0.1';
+const VERSION = 'klad-2.0.0';
 const SHELL = [
   '/', '/index.html', '/app.css', '/js/app.js', '/js/ink.js', '/js/store.js', '/js/samsung.js', '/js/structure.js', '/js/fonts.js', '/js/colour.js',
   '/lib/perfect-freehand.mjs', '/manifest.webmanifest',

@@ -5,8 +5,8 @@ becomes neat. A *kladblok* is a scratch pad. It can also mean a blot of ink.
 
 A pen-first note-taking web app for iPad (Apple Pencil), Samsung tablets (S Pen) and Windows pens.
 It runs as a Cloudflare Worker at **klad.example.com**, behind Cloudflare Zero Trust, and saves
-notebooks to Google Drive. Everyone you let in through Zero Trust connects their own Google Drive and
-sees only their own notes:
+notebooks to Google Drive or OneDrive. Everyone you let in through Zero Trust connects their own
+Google Drive or OneDrive and sees only their own notes:
 
 ```
 Google Drive
@@ -103,6 +103,33 @@ npx wrangler secret put GOOGLE_CLIENT_SECRET
 
 (Wrangler may say the Worker doesn't exist yet and offer to create it: say yes.)
 
+## 3b. OneDrive too (optional)
+
+Skip this to offer Google Drive only. With it, each person picks Google Drive or OneDrive when they
+first connect, and can copy everything across to the other one later. Personal Microsoft accounts
+(outlook.com, hotmail) and work or school Microsoft 365 accounts both work.
+
+You need a work or school Microsoft account to do this (registering an app needs a Microsoft Entra
+directory; a free Azure account gives you one). The people using Klad can use any Microsoft account.
+
+1. Go to [entra.microsoft.com](https://entra.microsoft.com) → **Entra ID → App registrations → New registration**.
+   - **Name:** `Klad`. OneDrive names Klad's folder after this: notes go in **OneDrive › Apps › Klad**.
+   - **Supported account types:** *Accounts in any organizational directory and personal Microsoft accounts*.
+   - **Redirect URI:** platform **Web**, `https://klad.example.com/auth/onedrive/callback`
+2. On the app's **Overview**, copy the **Application (client) ID** into `wrangler.jsonc` (`MS_CLIENT_ID`).
+3. **Certificates & secrets → New client secret**. Copy its **Value** (not the Secret ID) and store it:
+
+   ```sh
+   npx wrangler secret put MS_CLIENT_SECRET
+   ```
+
+   Microsoft secrets expire (24 months at most). Put a reminder in your calendar: when it expires,
+   OneDrive users get asked to reconnect until you make a new secret and store it the same way.
+4. **API permissions → Add a permission → Microsoft Graph → Delegated permissions**: tick
+   `Files.ReadWrite.AppFolder` and `offline_access`. (You can remove `User.Read`; Klad doesn't use it.)
+   `Files.ReadWrite.AppFolder` only reaches Klad's own folder, the same way Google's `drive.file` works.
+   If your organisation stops people approving apps themselves, click **Grant admin consent** here.
+
 ## 4. Deploy and connect
 
 ```sh
@@ -113,22 +140,23 @@ Cloudflare connects the Worker to `klad.example.com` and sets up the DNS record 
 itself. If the deploy says the zone wasn't found, `example.com` isn't in the Cloudflare account you
 logged in to with `wrangler login`.
 
-Open `https://klad.example.com`, sign in through Cloudflare Access, then tap **Connect Google Drive**
-and allow access. The app creates a `Notes` folder in your Drive. (To use a different name, change
-`ROOT_FOLDER_NAME` before connecting.)
+Open `https://klad.example.com`, sign in through Cloudflare Access, then choose **Google Drive**
+(or **OneDrive**, if you did step 3b) and allow access. In Google Drive the app creates a `Notes`
+folder (to use a different name, change `ROOT_FOLDER_NAME` before connecting); in OneDrive, notes go
+in **Apps › Klad**.
 
-Everyone else you allowed in step 2 does the same with their own Google account. The first deploy also
-sets up the Durable Object that keeps each person's Google sign-in; there's nothing to create by hand.
+Everyone else you allowed in step 2 does the same with their own Google or Microsoft account. The first
+deploy also sets up the Durable Object that keeps each person's sign-ins; there's nothing to create by hand.
 
 ### More than one person
 
-- Each person is known by the email they sign in to Cloudflare Access with. Their Google sign-in is
-  kept in their own Durable Object (a small private store on Cloudflare), and the Worker only ever
-  reaches their own Drive with it.
-- Klad can only see files it made (Google's `drive.file` permission), so even in someone's own Drive
-  it can't read anything outside their `Notes` folder.
+- Each person is known by the email they sign in to Cloudflare Access with. Their Google and Microsoft
+  sign-ins are kept in their own Durable Object (a small private store on Cloudflare), and the Worker
+  only ever reaches their own Google Drive or OneDrive with them.
+- Klad can only see files it made (Google's `drive.file` permission), or its own folder in OneDrive
+  (`Files.ReadWrite.AppFolder`), so it can't read anything else in anyone's storage.
 - On a shared computer or tablet, each person's offline copies are kept separately in the browser.
-- Removing someone from the Access policy stops them getting in. Their notes stay in their own Drive.
+- Removing someone from the Access policy stops them getting in. Their notes stay in their own storage.
 - People outside your Google Workspace can connect too, as long as the Google sign-in app is
   **In production** (step 3); in **Testing** it only works for the test users you list there.
 
@@ -154,34 +182,39 @@ It then opens full screen like an app, and keeps working offline.
 | **Fonts** | Inter is the default. Tap the font name in the toolbar to pick another: a short list, or **Other Google Font…** for any font on [fonts.google.com](https://fonts.google.com). Each font downloads once per device and is kept for offline use. PDFs use the same font, and their text can still be searched and copied. |
 | **Lasso** | Draw around ink or text to select it, then drag inside the box to move it, tap a colour to recolour it, or Delete. |
 | **Undo / redo** | Toolbar buttons, or Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y on a keyboard. |
-| **Pages** | Opening a notebook shows all its pages as thumbnails. Tap one to write on it; the back button returns to the thumbnails. Each thumbnail's ⋯ button can delete that page. |
-| **New pages** | Pages are A4. When you write on the last two lines of the last page (of the notebook, or of a section), a new page is added after it; tap › to carry on. You can also add a page any time with the add-page button, and it goes right after the page you're on, in the same section. |
+| **Notes** | A notebook holds notes, each with a title and one or more A4 pages. Opening a notebook shows them as cards: the title with its page count in brackets, like *Penrith rear boundary (3)*. Tap one to write in it; the back button returns to the cards. Tap the title at the top of the editor (or **Rename** in a card's ⋯ menu) to rename a note; its page files are renamed too. The add-note button starts a new note right after the one you're on. |
+| **Endless notes** | New notes are endless: the pages scroll on one under the other with a blank page always waiting underneath, so you just keep writing. Dashed lines marked *Page 2*, *Page 3*… show where each A4 page ends. Each page is still its own file, so only the page you write on is saved again, and a long note's pages load as you scroll to them. Writing and drawings can cross a page break: they're kept with the page they start on, and show cut at the page edge in that page's file and in PDFs. Blank pages left at the end of an endless note are removed when you leave it. |
+| **A4 pages** | In a note's ⋯ menu, switch between **Endless** and **A4 pages** (separate sheets with gaps between them). In A4 pages, writing on the last two lines of the last page adds another page, and **Add a page** / **Remove last page** are in the ⋯ menu. **Margin line** turns the red margin on or off; it's off for new notes, so you can write right from the left edge. Notes made before version 2 open as one A4 page with a margin. |
+| **Joining notes** | Tap **Select** above the cards, tap two or more notes, then **Join**. Give the joined note a title, put the notes in order with the arrows, and choose Endless or A4 pages. Each note starts on a new page. Nothing is rewritten: the pages just become one note (and their files are renamed after it). **Undo** on the message straight after splits them again. A card's ⋯ menu has **Join with other notes…** too. |
+| **Google Drive and OneDrive** | Notes live in one of the two. **Notebooks → ⋯ → Copy everything to OneDrive** (or Google Drive) connects the other one if needed, copies every notebook, section, note and post-it across, and then offers to switch Klad to it. Nothing is removed from where they were. If copying stops part-way, run it again and it carries on. **Switch to…** in the same menu goes back and forth. |
 | **Sections** | **Add → New section** on the page thumbnails. A section is a folder inside the notebook's folder in Drive, so pages in it are files in that folder. Tap a section's heading to fold it away; its ⋯ menu adds a page, renames it, or deletes it (keeping its pages in the notebook, or deleting them too). Making, renaming and deleting sections needs a connection; everything else works offline. Folders you make inside a notebook in Drive show up as sections too. |
 | **Notebook covers** | Each cover shows the notebook's title, when it was made and when it was last edited. The paper edges behind it get thicker as it fills up (1–2 pages up to 100+). Pick a cover colour when you make a notebook (19 colours, or any colour from the rainbow button), and change it later from the notebook's ⋯ menu. |
 | **Colours** | Pen, highlighter, text and post-it colours each have a rainbow button for any colour (strength and brightness, hue, or a hex code). Custom colours you've used show under **Recent**. On a dark post-it, dark ink shows in white so it stays readable, in exports too. |
 | **Post-its** | The **Post-its** card at the top of Notebooks opens a board of square sticky notes. **Add** starts a new note at the front of the board; write on it with the pen like any page. Pick a note's colour in its ⋯ menu (on the board or in the editor); new notes use the colour you picked last. Drag notes to rearrange them, the same way as pages. **Share as image** sends a note to Google Keep or anywhere else as a picture. |
 | **Reordering** | Drag pages and sections around the thumbnails. With a mouse, just drag. With a pen or finger, press and hold for a moment, then drag (a quick swipe still scrolls). Drop a page on a section's heading to put it in that section, or drag it out to take it out. A page's ⋯ menu can also move it to a section. The page arrows in the editor follow this order, through each section in turn. |
-| **Import from Samsung Notes** | **Notebooks → ⋯ → Import from Samsung Notes**, then pick one or more `.sdocx` files (in Samsung Notes: open a note → ⋯ → **Save as file** → **Samsung Notes file**). Each note becomes a new notebook. Handwriting, highlighter and drawn shapes become editable Klad ink; long scrolling notes are split into A4 pages. Typed text, tables and pictures in Samsung notes aren't brought across yet. The first import downloads the 12 MB file reader once. |
-| **⋯ menu** | Line spacing for the notebook (7 mm or 8.7 mm), fit page to width, delete page. |
-| **Share menu** | Export this page or the whole notebook as a PDF, or **Share as image** (PNG). On iPad and Android, Share as image opens the share sheet, so you can pick Google Keep. On Windows it copies the image so you can paste it into keep.google.com. Turn **Include ruled lines** off for plain paper. |
+| **Import from Samsung Notes** | **Notebooks → ⋯ → Import from Samsung Notes**, then pick one or more `.sdocx` files (in Samsung Notes: open a note → ⋯ → **Save as file** → **Samsung Notes file**). Each Samsung note becomes a new notebook holding one endless note with the same title, one file per page. Handwriting, highlighter and drawn shapes become editable Klad ink. Typed text, tables and pictures in Samsung notes aren't brought across yet. The first import downloads the 12 MB file reader once. |
+| **⋯ menu** | This note's view (Endless or A4 pages) and margin line, line spacing for the notebook (7 mm or 8.7 mm), fit page to width, delete note. |
+| **Share menu** | Export this note (one PDF page per A4 page) or the whole notebook as a PDF, or **Share as image** (PNG). On iPad and Android, Share as image opens the share sheet, so you can pick Google Keep. On Windows it copies the image so you can paste it into keep.google.com. Turn **Include ruled lines** off for plain paper. |
 
-**Saving and sync.** Every stroke is saved on the device straight away and sent to Google Drive a
-couple of seconds later. The pill in the toolbar shows where things stand:
+**Saving and sync.** Every stroke is saved on the device straight away and sent to Google Drive (or
+OneDrive) a couple of seconds later. The pill in the toolbar shows where things stand:
 
-- **Saved to Drive**: everything is uploaded.
+- **Saved to Google Drive** (or OneDrive): everything is uploaded.
 - **Offline · saved on this device**: it will upload when you're back online.
 - **Sign in again**: your Cloudflare Access session expired. Tap to reload and sign in.
-- **Reconnect Drive**: Google access was removed. Tap to connect again.
+- **Reconnect Google Drive** (or OneDrive): access was removed. Tap to connect again.
 
-**Two devices, same page.** If the same page was changed on two devices before they synced,
-nothing is lost: the version from the device that synced second is kept as a separate page,
-named like `Page 3 (conflict, iPad 19 Nov 4.45 pm).svg`, right after the original.
+**Two devices, same page.** If the same page of a note was changed on two devices before they
+synced, nothing is lost: the version from the device that synced second is kept as a separate note,
+named like `Site visit · 3 (conflict, iPad 19 Nov 4.45 pm).svg`, right after the original.
 
-**Files in Drive.** Each page is a normal SVG image, so Drive can preview it. Only edit notes in the
+**Files in Drive.** Each page is a normal SVG image, named after its note (`Site visit · 1.svg`,
+`Site visit · 2.svg`…), so Drive and OneDrive can preview it. Which pages make up each note, and the
+note's title and layout, are in the notebook's `_notebook.json`. Only edit notes in the
 app. Renaming files is fine, but a page edited in another program can't be opened for editing here.
 
-Deleting a notebook or page in the app moves it to the Google Drive bin, where you can restore it for
-30 days.
+Deleting a notebook or note in the app moves it to the Google Drive bin, where you can restore it for
+30 days, or to the OneDrive recycle bin.
 
 ## Costs
 
@@ -190,11 +223,11 @@ For a handful of people this stays well within the free plans:
 - **Workers:** loading the app is free and unlimited. Saves are a few thousand requests a day at most,
   against a limit of 100,000. Each request does very little work (PDFs and images are made on your device).
   A font costs one request per device the first time it's used, and Cloudflare's cache answers it after that.
-- **Durable Objects:** one per person, holding only their Google sign-in. It's asked about once an hour
+- **Durable Objects:** one per person, holding only their Google and Microsoft sign-ins. It's asked about once an hour
   per person (when Google's short-lived access token runs out) or when a fresh Worker starts: a few
   dozen requests a day each, against a free limit of 100,000, and it sleeps in between.
 - **Zero Trust:** free for up to 50 users.
-- **Google Drive:** the API is free. Pages use your normal Drive storage (a full page is a few hundred KB).
+- **Google Drive and OneDrive:** their APIs are free. Pages use your normal storage (a full page is a few hundred KB).
 
 ## Files
 
@@ -204,13 +237,14 @@ CHANGELOG.md           what changed in each version
 scripts/sync-version.mjs  copies the version from package.json into public/sw.js
 scripts/publish-public.mjs  makes the public copy, with your settings replaced (run by
                        .github/workflows/publish-public.yml for every release)
-src/worker.js          the Worker: Access check, Google sign-in (one Durable Object per person), Google Drive
+src/worker.js          the Worker: Access check, Google and Microsoft sign-in (one Durable Object per
+                       person), Google Drive and OneDrive
 public/index.html      the app
 public/app.css         styles (light and dark)
 public/js/app.js       screens, toolbar, pen input, export
 public/js/ink.js       ink drawing, eraser, lasso, SVG / PDF / PNG
 public/js/store.js     on-device storage and Drive sync
-public/js/structure.js page and section order, and merging it between devices
+public/js/structure.js notes (which pages make each one), sections and order, and merging them between devices
 public/js/fonts.js     Google Fonts for typed text: loading, measuring, and shapes for PDFs
 public/sw.js           offline support
 public/icons/          logo (logo.svg; logo-dark.svg for dark mode), wordmark.svg, favicon.svg and app icons

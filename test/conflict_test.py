@@ -4,7 +4,7 @@ URL='http://localhost:8787/'
 errs=[]
 def files(): time.sleep(0.6); return json.load(open('/tmp/drive.json'))
 def pen(cdp, page, pts):
-    bx=page.locator('#c-live').bounding_box(); s=bx['width']/794
+    bx=page.locator('#page').bounding_box(); s=bx['width']/794
     P=[(bx['x']+x*s, bx['y']+y*s) for x,y in pts]
     cdp.send('Input.dispatchMouseEvent',{'type':'mousePressed','x':P[0][0],'y':P[0][1],'button':'left','clickCount':1,'pointerType':'pen','force':.5})
     for x,y in P[1:]: cdp.send('Input.dispatchMouseEvent',{'type':'mouseMoved','x':x,'y':y,'button':'left','buttons':1,'pointerType':'pen','force':.5})

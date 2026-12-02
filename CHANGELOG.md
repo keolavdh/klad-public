@@ -2,6 +2,30 @@
 
 What changed in each version of Klad, newest first. How the numbers work: [VERSIONING.md](VERSIONING.md).
 
+## 2.0.0
+
+Notes, like Samsung Notes, and OneDrive. (A major version: notebooks now group pages into notes,
+which Klad 1.x shows as separate pages, and there's new optional setup for OneDrive.)
+
+- A notebook now holds **notes**, each with a title and as many A4 pages as it needs. Cards and the
+  editor show the title with the page count: *Site visit (3)*. Tap the title to rename a note.
+- Each page is still its own SVG file, named after its note (`Site visit · 2.svg`). Saving uploads
+  only the pages that changed, and a long note's pages load as you scroll to them.
+- **Endless notes**, the default for new notes: the pages scroll on one under the other with dashed
+  page breaks, and a new page is added as you write. Or switch a note to **A4 pages** (separate sheets).
+- The red **margin line** is now optional, and off for new notes.
+- **Join** notes: Select, pick two or more, choose the order and view. Each starts on a new page.
+  Only the notebook's manifest changes, and Undo splits them again.
+- **OneDrive** (optional, see step 3b of the README): each person picks Google Drive or OneDrive when
+  connecting. Personal and work or school Microsoft accounts both work; notes go in OneDrive › Apps › Klad.
+- **Copy everything** to the other service and switch to it, from the Notebooks ⋯ menu. Nothing is
+  removed from where notes were; copying carries on where it stopped if interrupted.
+- PDF export: one page per page file; writing that crosses a page break shows on both pages.
+- Samsung Notes import makes one endless note per Samsung note.
+- In A4 pages, writing at the bottom of the last page adds a page to the same note.
+- Existing pages open as notes of one page with a margin, as before.
+- Fixed: quick changes to a notebook while it was syncing could lose a page from its order.
+
 ## 1.0.1
 
 - Fixed: connecting Google Drive failed with "Worker threw exception" (error 1101). The sign-in was

@@ -139,8 +139,100 @@ globalThis.fetch = async (input, init = {}) => {
       return J(pick(f, fields));
     }
   }
+  if (u.host === 'login.microsoftonline.com') {
+    const b = new URLSearchParams(await req.text());
+    msCalls.token++;
+    msCalls.scopes.push(b.get('scope'));
+    if (b.get('grant_type') === 'authorization_code') {
+      const m = /^mscode-(\w+)$/.exec(b.get('code') || '');
+      if (!m) return J({ error: 'invalid_grant' }, 400);
+      return J({ access_token: 'ms-at-' + m[1], refresh_token: 'ms-rt-' + m[1] + '-1', expires_in: 3600 });
+    }
+    // Microsoft rotates refresh tokens: each refresh hands out the next one.
+    const m = /^ms-rt-(\w+)-(\d+)$/.exec(b.get('refresh_token') || '');
+    if (!m || msRevoked.has(m[1])) return J({ error: 'invalid_grant' }, 400);
+    return J({ access_token: 'ms-at-' + m[1], refresh_token: `ms-rt-${m[1]}-${+m[2] + 1}`, expires_in: 3600 });
+  }
+  if (u.host === 'od-download.example') {
+    const f = od.items.get(decodeURIComponent(u.pathname.slice(1)));
+    return f ? new Response(f.content) : new Response('gone', { status: 404 });
+  }
+  if (u.host === 'graph.microsoft.com') return fakeGraph(req, u);
   return realFetch(input, init);
 };
+
+// ---- fake OneDrive (Microsoft Graph), app folder only ----
+export const od = { items: new Map(), n: 0, calls: 0 };
+export const msCalls = { token: 0, scopes: [] };
+export const msRevoked = new Set();
+function odMk(owner, parent, name, extra = {}) {
+  const id = `D4648F06C91D9D3D!${++od.n}`;
+  const now = new Date(Date.now() + od.n).toISOString();
+  const f = { id, name, parent, owner, deleted: false, content: '', cTag: 'c1', eTag: 'e1', v: 1, createdDateTime: now, lastModifiedDateTime: now, ...extra };
+  od.items.set(id, f);
+  return f;
+}
+const odGone = f => { for (let x = f, n = 0; x && n < 10; x = od.items.get(x.parent), n++) if (x.deleted) return true; return false; };
+const odOut = f => ({ id: f.id, name: f.name, ...(f.folder ? { folder: { childCount: 0 } } : { file: { mimeType: f.mime || 'application/octet-stream' } }), cTag: f.cTag, eTag: f.eTag, parentReference: { id: f.parent }, createdDateTime: f.createdDateTime, lastModifiedDateTime: f.lastModifiedDateTime });
+const odBump = (f, content) => { f.v++; if (content !== undefined) { f.content = content; f.cTag = 'c' + f.v; } f.eTag = 'e' + f.v; f.lastModifiedDateTime = new Date().toISOString(); };
+function odUnique(parent, name, owner) {
+  const taken = n => [...od.items.values()].some(x => x.parent === parent && x.name === n && !odGone(x) && x.owner === owner);
+  if (!taken(name)) return name;
+  const m = /^(.*?)(\.[^.]*)?$/.exec(name);
+  for (let i = 1; ; i++) { const n = `${m[1]} ${i}${m[2] || ''}`; if (!taken(n)) return n; }
+}
+async function fakeGraph(req, u) {
+  od.calls++;
+  const acct = (/^Bearer ms-at-(\w+)$/.exec(req.headers.get('authorization') || '') || [])[1];
+  if (!acct) return J({ error: { code: 'InvalidAuthenticationToken' } }, 401);
+  const p = decodeURIComponent(u.pathname.replace('/v1.0/me/drive', ''));
+  const mine = f => f && f.owner === acct && !odGone(f);
+  let approot = [...od.items.values()].find(f => f.owner === acct && f.approot);
+  if (!approot) approot = odMk(acct, null, 'Klad', { folder: true, approot: true });
+  if (p === '/special/approot') return J(odOut(approot));
+  let m;
+  // /items/{parent}:/{name}[:/content]
+  if ((m = /^\/items\/([^/:]+):\/(.+?)(:\/content)?$/.exec(p))) {
+    const parent = od.items.get(m[1]);
+    if (!mine(parent)) return J({ error: { code: 'itemNotFound' } }, 404);
+    const existing = [...od.items.values()].find(f => f.parent === parent.id && f.name === m[2] && mine(f));
+    if (!m[3]) return existing ? J(odOut(existing)) : J({ error: { code: 'itemNotFound' } }, 404);
+    if (req.method !== 'PUT') return J({ error: 'method' }, 405);
+    const body = await req.text();
+    const rename = u.searchParams.get('@microsoft.graph.conflictBehavior') === 'rename';
+    if (existing && !rename) {
+      const im = req.headers.get('if-match');
+      if (im && im !== existing.eTag) return J({ error: { code: 'resourceModified' } }, 412);
+      odBump(existing, body);
+      return J(odOut(existing));
+    }
+    if (req.headers.get('if-match')) return J({ error: { code: 'resourceModified' } }, 412);
+    const f = odMk(acct, parent.id, existing ? odUnique(parent.id, m[2], acct) : m[2], { mime: req.headers.get('content-type'), content: body });
+    return J(odOut(f), 201);
+  }
+  if ((m = /^\/items\/([^/]+)(\/children|\/content)?$/.exec(p))) {
+    const f = od.items.get(m[1]);
+    if (!mine(f)) return J({ error: { code: 'itemNotFound' } }, 404);
+    if (m[2] === '/children' && req.method === 'GET') return J({ value: [...od.items.values()].filter(x => x.parent === f.id && mine(x)).map(odOut) });
+    if (m[2] === '/children' && req.method === 'POST') {
+      const b = await req.json();
+      const n = b['@microsoft.graph.conflictBehavior'] === 'rename' ? odUnique(f.id, b.name, acct) : b.name;
+      return J(odOut(odMk(acct, f.id, n, b.folder ? { folder: true } : {})), 201);
+    }
+    if (m[2] === '/content' && req.method === 'GET') return new Response(null, { status: 302, headers: { location: 'https://od-download.example/' + encodeURIComponent(f.id) } });
+    if (m[2] === '/content' && req.method === 'PUT') { odBump(f, await req.text()); return J(odOut(f)); }
+    if (!m[2] && req.method === 'GET') return J(odOut(f));
+    if (!m[2] && req.method === 'PATCH') {
+      const b = await req.json();
+      if (b.parentReference && b.parentReference.id) { const t = od.items.get(b.parentReference.id); if (!mine(t)) return J({ error: { code: 'itemNotFound' } }, 404); f.parent = t.id; }
+      if (b.name) f.name = b.name;
+      odBump(f);
+      return J(odOut(f));
+    }
+    if (!m[2] && req.method === 'DELETE') { f.deleted = true; return new Response(null, { status: 204 }); }
+  }
+  return J({ error: 'not faked: ' + req.method + ' ' + p }, 400);
+}
 
 // ---- fake Durable Objects (one UserVault per person) & assets ----
 const { UserVault } = await import('../src/worker.js');
@@ -159,8 +251,15 @@ export function vaultFor(name) {
 }
 // Connects Google Drive for a person without the sign-in screens.
 export async function connectUser(user = 'me@example.com', refresh = 'rt1') { await vaultFor(user).ctx.storage.put('refresh', refresh); }
+// Connects OneDrive (Microsoft account `acct`) for a person; active: make it where their notes go.
+export async function connectOneDrive(user = 'me@example.com', acct = 'M', active = false) {
+  const st = vaultFor(user).ctx.storage;
+  await st.put('refresh:onedrive', `ms-rt-${acct}-1`);
+  if (active) await st.put('active', 'onedrive');
+}
 export const env = {
   ACCESS_TEAM_DOMAIN: TEAM, ACCESS_AUD: AUD, GOOGLE_CLIENT_ID: 'cid', GOOGLE_CLIENT_SECRET: 'sec', ROOT_FOLDER_NAME: 'Notes',
+  MS_CLIENT_ID: 'ms-cid', MS_CLIENT_SECRET: 'ms-sec',
   CF_VERSION_METADATA: { id: '7f3c9a21-4b6e-4d0a-9c2f-1e8b5d3a6c40', tag: '', timestamp: '2026-11-29T08:41:12.000Z' },
   VAULT: {
     idFromName: name => name,
@@ -200,7 +299,8 @@ export function serve(port, { withAccess = true } = {}) {
       if (withAccess) headers.set('cf-access-jwt-assertion', await accessJwt(who ? { email: decodeURIComponent(who) } : {}));
       if (nreq.url.startsWith('/test/connect?')) {
         const q = new URL(nreq.url, 'http://x').searchParams;
-        await connectUser(q.get('user'), q.get('refresh'));
+        if (q.get('onedrive')) await connectOneDrive(q.get('user') || 'me@example.com', q.get('onedrive'), q.get('active') === '1');
+        else await connectUser(q.get('user'), q.get('refresh'));
         nres.writeHead(200); nres.end('ok'); return;
       }
       const body = ['GET', 'HEAD'].includes(nreq.method) ? undefined : Buffer.concat(chunks);
