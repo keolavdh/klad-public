@@ -65,7 +65,7 @@ const COVERS = [['Klad navy', '#1C2B4A'], ['Ink', '#1F2A44'], ['Slate', '#56657A
 const SPINES = COVERS.map(c => c[1]);
 
 let editing = null; // the typing box, when typing: { ta, item, x, y, w, s, l, c, f }
-const defaults = { tool: 'pen', penColour: 0, hlColour: 0, penSize: 1, hlSize: 1, txColour: 0, txSize: 0, font: fonts.DEFAULT_FONT, recentFonts: [], eraser: 'stroke', mouseDraws: true, lines: true, lastNb: null, lastPage: 0 };
+const defaults = { tool: 'pen', penColour: 0, hlColour: 0, penSize: 1, hlSize: 1, txColour: 0, txSize: 0, font: fonts.DEFAULT_FONT, recentFonts: [], eraser: 'stroke', mouseDraws: true, twoFingerScroll: false, lines: true, lastNb: null, lastPage: 0 };
 let settings = { ...defaults };
 try { settings = { ...defaults, ...JSON.parse(localStorage.getItem('klad-settings') || '{}') }; } catch { /* storage unavailable */ }
 function saveSettings() { try { localStorage.setItem('klad-settings', JSON.stringify(settings)); } catch { /* ignore */ } }
@@ -411,7 +411,7 @@ $('#new-nb').addEventListener('click', async () => {
 
 $('#lib-more').addEventListener('click', e => {
   openMenu(e.currentTarget,
-    item('import', 'Import from Samsung Notes', '.sdocx files: handwriting becomes editable ink', 'data-a="samsung"') +
+    item('import', 'Import notes', 'Samsung Notes (.sdocx) or Klad pages (.svg)', 'data-a="samsung"') +
     item('sync', 'Sync now', '', 'data-a="sync"') +
     item('link', `Reconnect ${storeName()}`, 'Use this if saving keeps failing', 'data-a="reconnect"') +
     storageItems() +
@@ -518,69 +518,207 @@ function showAbout() {
   });
 }
 
-/* ---------- import from Samsung Notes ---------- */
+/* ---------- importing: Samsung Notes (.sdocx) and Klad pages (.svg) ---------- */
 
-function pickSamsungFiles() {
+// target: { nbId } to import straight into that notebook (from its Add menu). Otherwise Klad asks
+// where the notes should go once it has read the files.
+function pickSamsungFiles(target = null) {
   const input = document.createElement('input');
   input.type = 'file';
   input.multiple = true;
   // No file-type filter: phones don't know the .sdocx type and would grey the files out.
-  input.addEventListener('change', () => { if (input.files.length) importSamsung([...input.files]); });
+  input.addEventListener('change', () => { if (input.files.length) importFiles([...input.files], target); });
   input.click();
 }
 
-async function importSamsung(files) {
+const pageSVG = (page, margin = false) => ink.toSVG(page, 'narrow', null, { view: 'pages', margin, pages: 1, fixed: true });
+
+// A Klad page file (from Klad's own folder, a template, or an older Klad's tall note): its strokes,
+// split into A4 pages by where each one starts.
+async function readKladSVG(file) {
+  const r = ink.fromSVG(await file.text());
+  if (r.unreadable || !/<metadata id="(?:klad|ink-notes)-data">/.test(await file.slice(0, 4e6).text()))
+    throw new Error(`“${file.name}” isn’t a Klad page. Only SVG files saved by Klad can be imported.`);
+  const pages = [];
+  for (const st of r.strokes) {
+    const y = st.t === 'text' ? st.y + 1 : st.p[1];
+    const p = Math.max(0, Math.min(ink.MAX_PAGES - 1, Math.floor(y / ink.PAGE_H)));
+    (pages[p] ||= []).push(p ? ink.translated(st, 0, -p * ink.PAGE_H) : st);
+  }
+  const n = Math.max(1, pages.length, r.layout && r.layout.view === 'pages' ? r.layout.pages : 1);
+  return {
+    name: file.name.replace(/\.svg$/i, '').replace(/ · \d+$/, ''),
+    pages: Array.from({ length: n }, (_, i) => pages[i] || []),
+    layout: r.note ? { view: 'pages', margin: false } : { view: r.layout.view, margin: r.layout.margin },
+    report: { text: 0, images: 0, other: 0 }
+  };
+}
+
+async function importFiles(files, target = null) {
+  const back = () => (target ? openPages(target.nbId) : showLibrary());
   show('loading');
   const msg = t => { $('#loading p').textContent = t; };
-  const done = [], failed = [];
+  const failed = [];
   const totals = { text: 0, images: 0, other: 0 };
-  let samsung;
-  try {
-    msg('Getting the Samsung Notes reader ready… (first time only)');
-    samsung = await import('./samsung.js');
-  } catch (e) { toast(errorText(e)); return showLibrary(); }
+  let samsung = null;
+  // What a file is comes from its first bytes, not its name: tablets and cloud pickers often hand
+  // over files without the .svg ending or a type (a Samsung Notes file is a zip, starting "PK").
+  const kinds = new Map();
+  for (const f of files) {
+    const head = await f.slice(0, 1024).text().catch(() => '');
+    kinds.set(f, /^PK/.test(head) ? 'sdocx' : /<svg[\s>]/i.test(head) || /^\s*<\?xml/i.test(head) || /\.svg$/i.test(f.name) ? 'svg' : 'other');
+  }
+  const isSVG = f => kinds.get(f) === 'svg';
+  if (files.some(f => kinds.get(f) === 'sdocx')) {
+    try {
+      msg('Getting the Samsung Notes reader ready… (first time only)');
+      samsung = await import('./samsung.js');
+    } catch (e) { toast(errorText(e)); return back(); }
+  }
 
+  // Read them all first, so the question about where they go can list them.
+  const notes = [];
   for (let f = 0; f < files.length; f++) {
     const file = files[f];
-    const label = files.length > 1 ? ` (${f + 1} of ${files.length})` : '';
     try {
-      msg(`Reading “${file.name}”${label}…`);
-      const conv = await samsung.convert(file);
+      msg(`Reading “${file.name}”${files.length > 1 ? ` (${f + 1} of ${files.length})` : ''}…`);
+      if (kinds.get(file) === 'other') throw new Error(`“${file.name}” isn’t a Klad page (.svg) or a Samsung Notes file (.sdocx).`);
+      const conv = isSVG(file) ? await readKladSVG(file) : await samsung.convert(file);
       for (const k of Object.keys(totals)) totals[k] += conv.report[k];
-      const nb = await store.createNotebook(conv.name, 'narrow', SPINES[(done.length + 1) % SPINES.length]);
-      // The Samsung note becomes one endless note: its pages, one file each.
-      const ids = [];
-      for (let i = 0; i < conv.pages.length; i++) {
-        msg(`Saving “${conv.name}”${label}: page ${i + 1} of ${conv.pages.length}…`);
-        const made = await store.apiCall(`/api/notebooks/${nb.id}/pages?name=${encodeURIComponent(pageFileName(conv.name, i))}`, {
-          method: 'POST', headers: { 'content-type': 'image/svg+xml' },
-          body: ink.toSVG(conv.pages[i], 'narrow', null, { view: 'pages', margin: false, pages: 1, fixed: true })
-        });
-        ids.push(made.id);
-      }
-      const gid = 'n-' + crypto.randomUUID();
-      await store.apiCall(`/api/notebooks/${nb.id}/manifest`, {
-        method: 'PUT', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ manifest: { ...nb.manifest, v: 3, items: [gid], sections: {}, pages: [gid], notes: { [gid]: { title: conv.name, view: 'endless', margin: false, pages: ids } } }, manifestId: nb.manifestId })
-      });
-      done.push(`${conv.name} (${pagesText(ids.length)})`);
+      notes.push(conv);
     } catch (e) {
       console.error(e);
       failed.push(`${file.name}: ${errorText(e)}`);
     }
   }
-  msg('Loading…');
-  await showLibrary();
+
+  let dest = target ? { mode: 'existing', nbId: target.nbId, nbName: target.nbName, section: target.section || null } : null;
+  if (!dest && notes.length) {
+    await showLibrary();
+    dest = await askImportPlace(notes);
+    if (!dest) return;
+  }
+
+  const done = [];
+  let openAfter = null;
+  if (notes.length) {
+    show('loading');
+    try {
+      let nbId = dest.nbId, nbName = dest.nbName;
+      if (dest.newSection) {
+        msg(`Making the section “${dest.newSection}”…`);
+        const r = await store.createSection(nbId, dest.newSection);
+        dest.section = r.id;
+        nbName = `${nbName} › ${dest.newSection}`;
+      }
+      if (dest.mode === 'new') {
+        const nb = await store.createNotebook(dest.name, 'narrow', SPINES[Math.floor(Math.random() * SPINES.length)]);
+        nbId = nb.id; nbName = nb.name;
+      }
+      for (let k = 0; k < notes.length; k++) {
+        const conv = notes[k];
+        const label = notes.length > 1 ? ` (${k + 1} of ${notes.length})` : '';
+        msg(`Saving “${conv.name}”${label}…`);
+        try {
+          let into = nbId, where = nbName;
+          if (dest.mode === 'each') {
+            const nb = await store.createNotebook(conv.name, 'narrow', SPINES[(k + 1) % SPINES.length]);
+            into = nb.id; where = nb.name;
+          }
+          const lay = conv.layout || { view: 'endless', margin: false };
+          const t = await store.importNote(into, { title: conv.name, svgs: conv.pages.map(pg => pageSVG(pg, lay.margin)), section: dest.mode === 'existing' ? dest.section : null, view: lay.view, margin: lay.margin });
+          done.push({ title: t, pages: conv.pages.length, where });
+        } catch (e) {
+          console.error(e);
+          failed.push(`${conv.name}: ${errorText(e)}`);
+        }
+      }
+      if (dest.mode !== 'each' && done.length) openAfter = nbId;
+      store.syncNow();
+    } catch (e) { failed.push(errorText(e)); }
+  }
+
+  if (openAfter) await openPages(openAfter); else await back();
   const left = [];
   if (totals.text) left.push(`${totals.text} typed text box${totals.text === 1 ? '' : 'es'}`);
   if (totals.images) left.push(`${totals.images} image${totals.images === 1 ? '' : 's'}`);
   if (totals.other) left.push(`${totals.other} other item${totals.other === 1 ? '' : 's'}`);
+  const into = dest && dest.mode !== 'each' && done.length ? ` into ${done[0].where}` : '';
   await dialog({
-    title: failed.length && !done.length ? 'Import didn’t work' : 'Imported from Samsung Notes',
+    title: failed.length && !done.length ? 'Import didn’t work' : `Imported${into}`,
     cancel: '', confirm: 'OK',
-    body: (done.length ? `<p>New notebook${done.length === 1 ? '' : 's'}:</p><ul>${done.map(d => `<li>${esc(d)}</li>`).join('')}</ul>` : '') +
+    body: (done.length ? `<ul>${done.map(d => `<li>${esc(d.title)} (${pagesText(d.pages)})${dest.mode === 'each' ? ' · new notebook' : ''}</li>`).join('')}</ul>` : '') +
       (left.length ? `<p>Only handwriting and shapes come across from Samsung Notes, so these were left out: ${esc(left.join(', '))}.</p>` : '') +
       (failed.length ? `<p>Couldn’t import:</p><ul>${failed.map(d => `<li>${esc(d)}</li>`).join('')}</ul>` : '')
+  });
+}
+
+// Where imported notes go: a new notebook (the default), one you have (and a section in it), or a
+// new notebook for each. Returns { mode, name | nbId, nbName, section } or undefined.
+const NEW_SEC = '+new';
+// "Samsung Notes" for Samsung files, the note's own name for one Klad page, else "Imported notes".
+const importDefaultName = notes => (notes.every(n => !n.layout) ? 'Samsung Notes' : notes.length === 1 ? notes[0].name : 'Imported notes');
+async function askImportPlace(notes) {
+  let books = [];
+  try { books = (await store.listNotebooks()).list.filter(n => n.kind !== 'postits'); } catch { /* offline: new notebook only */ }
+  const n = notes.length;
+  const opt = (v, label, sub, on = false, off = false) => `<label class="imp-opt${off ? ' off' : ''}"><input type="radio" name="mode" value="${v}"${on ? ' checked' : ''}${off ? ' disabled' : ''}>
+    <span><b>${label}</b><small>${sub}</small></span></label>`;
+  return dialog({
+    title: `Import ${n} note${n === 1 ? '' : 's'}`,
+    confirm: 'Import',
+    body: `<ul class="imp-files">${notes.map(c => `<li><b>${esc(c.name)}</b> · ${pagesText(c.pages.length)}</li>`).join('')}</ul>
+      <div class="label">Put ${n === 1 ? 'it' : 'them'} in</div>
+      <div class="imp-opts">
+        ${opt('new', 'A new notebook', n === 1 ? 'As a note in a notebook of its own' : `All ${n} go in one notebook, each as a note`, true)}
+        ${opt('existing', 'A notebook I already have', books.length ? `Add ${n === 1 ? 'it as a note' : 'them as notes'} to a notebook, or one of its sections` : 'You don’t have any notebooks yet', false, !books.length)}
+        ${n > 1 ? opt('each', 'A new notebook for each', `${n} notebooks, one note in each`) : ''}
+      </div>
+      <label data-for="new">Notebook name<input type="text" name="name" maxlength="120" value="${esc(importDefaultName(notes))}"></label>
+      <div class="imp-pick" data-for="existing" hidden>
+        <label>Notebook<select name="nb">${books.map(b => `<option value="${esc(b.id)}">${esc(b.name)}</option>`).join('')}</select></label>
+        <label>Section<select name="sec"><option value="">Not in a section</option></select></label>
+      </div>
+      <label data-for="newsec" hidden>New section name<input type="text" name="secname" maxlength="120" value="${esc(importDefaultName(notes))}"></label>
+      <p class="hint" data-explain></p>`,
+    setup: f => {
+      const explain = {
+        new: 'Each one becomes a note with the same title, one file per page.',
+        existing: `${n === 1 ? 'It goes at the end as an endless note' : 'They go at the end, each as an endless note'} with the same title. A title the notebook already has gets a number, like “Lecture notes 2”.`,
+        each: 'Each notebook is named after the note in it.'
+      };
+      const sync = () => {
+        const m = f.mode.value;
+        f.querySelectorAll('[data-for]').forEach(el => { el.hidden = el.dataset.for === 'newsec' ? !(m === 'existing' && f.sec.value === NEW_SEC) : el.dataset.for !== m; });
+        f.querySelector('[data-explain]').textContent = explain[m];
+      };
+      const loadSections = async () => {
+        const sel = f.sec;
+        sel.innerHTML = '<option value="">Not in a section</option>';
+        if (!f.nb.value) return;
+        try {
+          for (const s of await store.notebookSections(f.nb.value)) sel.add(new Option(s.name, s.id));
+          sel.add(new Option('New section…', NEW_SEC));
+        } catch { /* offline: top level only (sections are folders, made online) */ }
+        sync();
+      };
+      f.addEventListener('change', e => {
+        if (e.target.name === 'mode') sync();
+        if (e.target.name === 'nb') loadSections();
+        if (e.target.name === 'sec') { sync(); if (f.sec.value === NEW_SEC) f.secname.select(); }
+      });
+      sync();
+      if (books.length) loadSections();
+    },
+    read: f => {
+      const m = f.mode.value;
+      if (m === 'new') return { mode: 'new', name: f.name.value.trim() || importDefaultName(notes) };
+      if (m === 'existing') {
+        const fresh = f.sec.value === NEW_SEC;
+        return { mode: 'existing', nbId: f.nb.value, nbName: f.nb.selectedOptions[0].textContent, section: fresh ? null : f.sec.value || null, newSection: fresh ? f.secname.value.trim() || importDefaultName(notes) : null };
+      }
+      return { mode: 'each' };
+    }
   });
 }
 
@@ -889,12 +1027,14 @@ $('#pages-add').addEventListener('click', async e => {
     const id = await newNote();
     return openPageFromGrid(S.order.indexOf(id));
   }
-  openMenu(e.currentTarget, item('addpage', 'New note', '', 'data-a="page"') + item('folder', 'New section', 'A folder in this notebook', 'data-a="section"'), m => {
+  openMenu(e.currentTarget, item('addpage', 'New note', '', 'data-a="page"') + item('folder', 'New section', 'A folder in this notebook', 'data-a="section"') +
+    '<div class="sep"></div>' + item('import', 'Import notes', 'Samsung Notes (.sdocx) or Klad pages (.svg), into this notebook', 'data-a="samsung"'), m => {
     m.onclick = ev => {
       const a = ev.target.closest('[data-a]');
       if (!a) return;
       closeMenu();
-      if (a.dataset.a === 'section') addSection(); else addPageIn(null);
+      if (a.dataset.a === 'samsung') pickSamsungFiles({ nbId: S.nb.id, nbName: S.nb.name });
+      else if (a.dataset.a === 'section') addSection(); else addPageIn(null);
     };
   });
 });
@@ -1933,13 +2073,22 @@ $('#options').addEventListener('click', async e => {
 
 /* ---------- pointer input ----------
    Pen (Apple Pencil, S Pen, Windows pens) draws. Mouse draws too unless turned off.
-   Fingers scroll and pinch-zoom, and are ignored while the pen is in use (palm rejection). */
+   Fingers scroll and pinch-zoom. Palm rejection: a touch is ignored while the pen is on the screen,
+   hovering just above it (S Pen and newer Apple Pencils report this), or lifted less than a second
+   ago; a contact the size of a palm is ignored once a pen has been used; and if the pen comes down
+   just after a touch began, that touch was the side of the hand, so the scrolling it did is undone.
+   "Scroll with two fingers" (⋯ menu) stops a single touch doing anything at all. */
 
 let act = null;
 let smoothPr = 0.5;
 const touches = new Map();
 let pinch = null;
 let lastPen = 0;
+let penUsed = false;
+const PALM_MS = 1000;
+const penNear = () => performance.now() - lastPen < PALM_MS;
+// A fingertip is up to about 40 px across (10 mm); a palm or the side of a hand is much bigger.
+const palmSized = e => penUsed && Math.max(e.width || 0, e.height || 0) > 60;
 
 // Pointer → note coordinates. In the A4 pages view a stroke stays on the sheet it started on.
 function toPage(e, page = act ? act.page : null) {
@@ -1951,8 +2100,8 @@ function toPage(e, page = act ? act.page : null) {
 scroller.addEventListener('pointerdown', e => {
   if (e.target.closest && e.target.closest('#text-edit')) return; // the typing box handles its own taps
   if (e.pointerType === 'touch') {
-    if (act || performance.now() - lastPen < 700) return;
-    touches.set(e.pointerId, { x: e.clientX, y: e.clientY, sx: e.clientX, sy: e.clientY, t0: performance.now() });
+    if (act || penNear() || palmSized(e)) return;
+    touches.set(e.pointerId, { x: e.clientX, y: e.clientY, sx: e.clientX, sy: e.clientY, t0: performance.now(), sl: scroller.scrollLeft, st: scroller.scrollTop });
     try { scroller.setPointerCapture(e.pointerId); } catch { /* ignore */ }
     if (touches.size === 2) startPinch();
     return;
@@ -1968,10 +2117,15 @@ scroller.addEventListener('pointerdown', e => {
     if (settings.tool === 'tx') return;
   }
   closeMenu();
+  if (e.pointerType === 'pen') {
+    // A touch that began just before the pen came down was the hand resting: put back any scrolling it did.
+    if (!pinch) for (const t of touches.values()) if (performance.now() - t.t0 < 800) { scroller.scrollLeft = t.sl; scroller.scrollTop = t.st; break; }
+    lastPen = performance.now();
+    penUsed = true;
+  }
   touches.clear();
   pinch = null;
   try { scroller.setPointerCapture(e.pointerId); } catch { /* ignore */ }
-  if (e.pointerType === 'pen') lastPen = performance.now();
 
   // Eraser end of a pen, or the side button of an S Pen / Surface pen, erases.
   const penEraser = e.pointerType === 'pen' && (e.button === 5 || (e.buttons & 32) || e.button === 2 || (e.buttons & 2));
@@ -2018,8 +2172,8 @@ function eraseAt(x, y) {
 
 scroller.addEventListener('pointermove', e => {
   if (e.pointerType === 'touch') return touchMove(e);
+  if (e.pointerType === 'pen') { lastPen = performance.now(); penUsed = true; } // hovering counts too
   if (!act || e.pointerId !== act.id) return;
-  if (e.pointerType === 'pen') lastPen = performance.now();
   const events = e.getCoalescedEvents ? e.getCoalescedEvents() : [e];
   for (const ev of (events.length ? events : [e])) {
     const [x, y] = toPage(ev);
@@ -2112,6 +2266,7 @@ function touchMove(e) {
   const px = t.x, py = t.y;
   t.x = e.clientX; t.y = e.clientY;
   if (touches.size === 1 && !pinch) {
+    if (settings.twoFingerScroll) return;
     scroller.scrollLeft -= t.x - px;
     scroller.scrollTop -= t.y - py;
   } else if (touches.size === 2 && pinch) {
@@ -2190,6 +2345,7 @@ $('#ed-more').addEventListener('click', e => {
         radioItem('Wide · 8.7 mm', sp === 'wide', 'data-a="sp" data-v="wide"')) +
     '<div class="sep"></div>' +
     toggleItem('Draw with mouse', settings.mouseDraws, 'data-a="mouse"') +
+    toggleItem('Scroll with two fingers', settings.twoFingerScroll, 'data-a="twofinger"') +
     item('fit', 'Fit page to width', '', 'data-a="fit"') +
     '<div class="sep"></div>' +
     item('trash', board() ? 'Delete this post-it' : 'Delete this note', '', 'data-a="delpage"', 'danger'),
@@ -2245,6 +2401,10 @@ $('#ed-more').addEventListener('click', e => {
           settings.mouseDraws = !settings.mouseDraws;
           saveSettings();
           a.setAttribute('aria-checked', String(settings.mouseDraws));
+        } else if (what === 'twofinger') {
+          settings.twoFingerScroll = !settings.twoFingerScroll;
+          saveSettings();
+          a.setAttribute('aria-checked', String(settings.twoFingerScroll));
         } else if (what === 'fit') {
           closeMenu();
           S.zoom = 1;

@@ -2,6 +2,35 @@
 
 What changed in each version of Klad, newest first. How the numbers work: [VERSIONING.md](VERSIONING.md).
 
+## 2.2.1
+
+- Fixed: importing a Klad page failed with "isn't a Samsung Notes file" when the file came without
+  its .svg ending or a file type (as tablets' and cloud services' file pickers often hand them over).
+  Klad now looks inside each file to tell a Klad page from a Samsung Notes file.
+
+## 2.2.0
+
+- **Import Klad pages (.svg)**: Notebooks → ⋯ → **Import notes** (and a notebook's Add menu) now take
+  SVG files saved by Klad, as well as Samsung Notes files. Handy for templates, and for pages copied
+  out of Google Drive, which Klad can't otherwise see. Each file becomes a note with its own layout;
+  a tall one is split into A4 pages.
+
+## 2.1.1
+
+- Better palm rejection on Samsung tablets (and iPads with Pencil hover): touches are ignored while
+  the S Pen hovers above the screen, and for a second after it lifts (was 0.7 s); a palm-sized contact
+  is ignored once the pen has been used; and if the side of your hand scrolls the page just before the
+  pen comes down, the page goes back to where it was.
+- New: **⋯ → Scroll with two fingers**, so a single touch (or a palm) does nothing at all.
+
+## 2.1.0
+
+- Samsung Notes import: choose where the notes go. **A new notebook** (the default, all of them in
+  one), **a notebook you already have** (at the top level, in one of its sections, or in a **new
+  section** made for them), or **a new notebook for each**. A notebook's **Add** menu also imports
+  straight into it.
+- An imported note whose title the notebook already has gets a number: *Lecture notes 2*.
+
 ## 2.0.0
 
 Notes, like Samsung Notes, and OneDrive. (A major version: notebooks now group pages into notes,

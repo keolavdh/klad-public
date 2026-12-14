@@ -437,3 +437,20 @@ dialog label.radio-row input { width: auto; height: auto; margin: 0; }
 dialog .label { font-size: 14px; font-weight: 500; margin-top: 12px; }
 .toast-btn { margin-left: 10px; border: 0; background: transparent; color: var(--highlight, #FF8500); font: inherit; font-weight: 700; padding: 4px 6px; cursor: pointer; }
 #toast:has(.toast-btn) { pointer-events: auto; }
+
+/* Samsung import: where to */
+.imp-files { margin: 0 0 4px; padding: 0; list-style: none; font-size: 14px; color: var(--muted); display: grid; gap: 2px; }
+.imp-files b { color: var(--text, inherit); }
+.imp-opts { display: grid; gap: 8px; margin-bottom: 8px; }
+dialog label.imp-opt { flex-direction: row; align-items: center; gap: 12px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 12px; cursor: pointer; }
+dialog label.imp-opt:has(input:checked) { border: 2px solid var(--accent); padding: 11px 13px; background: var(--accent-soft, rgba(28,43,74,.06)); }
+dialog label.imp-opt.off { opacity: .5; cursor: default; }
+dialog label.imp-opt input { width: 18px; height: 18px; margin: 0; flex: none; }
+.imp-opt span { display: flex; flex-direction: column; gap: 2px; }
+.imp-opt b { font-size: 15px; }
+.imp-opt small { font-size: 13px; font-weight: 400; color: var(--muted); }
+.imp-pick { display: flex; gap: 12px; }
+.imp-pick label { flex: 1; }
+dialog select { height: 44px; border: 1px solid var(--line); border-radius: 10px; padding: 0 10px; background: var(--bg); font: inherit; color: inherit; }
+dialog [hidden] { display: none !important; }
+dialog input[type="radio"] { accent-color: var(--accent); }

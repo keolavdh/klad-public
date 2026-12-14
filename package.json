@@ -1,6 +1,6 @@
 {
   "name": "klad",
-  "version": "2.0.0",
+  "version": "2.2.1",
   "scripts": {
     "deploy": "node scripts/sync-version.mjs --check && wrangler deploy",
     "dev": "wrangler dev",

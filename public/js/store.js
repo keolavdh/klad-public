@@ -919,3 +919,38 @@ export async function copyAll(to, onStep = () => {}) {
 export async function useStorage(p) {
   await apiJson('/api/storage', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ active: p }) });
 }
+
+/* ---------- importing ---------- */
+
+// Adds a note made of the given page files (SVG text, one per page) to a notebook, at the end of
+// the notebook or of a section. A title already used in the notebook gets a number: "Title 2".
+// Returns the title used.
+export async function importNote(nbId, { title, svgs, section = null, view = 'endless', margin = false }) {
+  let nb = await kvGet('nb:' + nbId);
+  if (!nb) nb = await openNotebook(nbId);
+  const s = structure(nb);
+  const used = new Set(s.pages.map(id => noteInfo(nb, id).title));
+  let t = String(title || 'Untitled').replace(/[\\/:*?"<>|]/g, '-').trim().slice(0, 130) || 'Untitled';
+  for (let n = 2, base = t; used.has(t); n++) t = `${base} ${n}`;
+  const files = [];
+  for (let i = 0; i < svgs.length; i++) {
+    const made = await apiJson(`/api/notebooks/${encodeURIComponent(nbId)}/pages?name=${encodeURIComponent(pageFileName(t, i))}${section ? '&section=' + encodeURIComponent(section) : ''}`, {
+      method: 'POST', headers: { 'content-type': 'image/svg+xml' }, body: svgs[i]
+    });
+    files.push({ id: made.id, name: made.name, version: made.version, section: made.section || null });
+  }
+  const gid = 'n-' + crypto.randomUUID();
+  await editNotebook(nbId, nb => {
+    nb.files = [...nb.files, ...files];
+    nb.manifest.notes = { ...(nb.manifest.notes || {}), [gid]: { title: t, view: view === 'pages' ? 'pages' : 'endless', margin: !!margin, pages: files.map(f => f.id) } };
+    nb.manifest = toManifest(nb.manifest, insertPage(nb, gid, { section }));
+  });
+  return t;
+}
+
+// A notebook's sections, from Drive (for choosing where an import goes).
+export async function notebookSections(nbId) {
+  const nb = await openNotebook(nbId);
+  const s = structure(nb);
+  return s.items.filter(id => s.sections[id]).map(id => ({ id, name: (nb.sections.find(x => x.id === id) || {}).name || 'Section' }));
+}
